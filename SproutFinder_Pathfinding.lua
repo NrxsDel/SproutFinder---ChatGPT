@@ -859,7 +859,14 @@ local STEER_SIDE_MEMORY = 2.0
 local STEER_SMOOTHING = 0.35
 
 local function directWalk(humanoid, root, target, generation)
+    -- The local character must be excluded from steering raycasts. Without this,
+    -- the rays can detect the player's own body/accessories as an obstacle and
+    -- prevent the fallback from selecting a clear direction.
     local ignore = {SproutFolder, target}
+    local character = getCharacter()
+    if character then
+        table.insert(ignore, character)
+    end
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr.Character then table.insert(ignore, plr.Character) end
     end
