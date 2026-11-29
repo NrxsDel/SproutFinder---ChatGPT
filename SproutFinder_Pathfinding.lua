@@ -16,7 +16,7 @@
     - Pathfinding-first obstacle avoidance to reachable approach points
     - Ground probing for approach points
     - Jump waypoints, blocked-path detection, stuck recovery and replanning
-    - Raycast obstacle-steering fallback when navmesh routes fail
+    - Pathfinding-only movement; retries when no valid route is returned
 
     NOT INCLUDED:
     - Sprout attacking/breaking
@@ -613,7 +613,7 @@ local function scan()
 end
 
 --==================================================
--- PATHFINDING-FIRST MOVEMENT HELPERS (GROUND-PROBED + RELAXED-AGENT RECOVERY)
+-- PATHFINDING-ONLY MOVEMENT HELPERS (GROUND-PROBED + RELAXED-AGENT RECOVERY)
 --==================================================
 local function stopMovement()
     movementGeneration += 1
@@ -795,7 +795,7 @@ local function findApproachPath(root, target)
     return nil, nil, lastError
 end
 
-local function moveToWaypoint(humanoid, root, waypoint, generation, target)
+local function moveToWaypoint(humanoid, root, waypoint, generation, target, shouldAbort)
     if generation ~= movementGeneration then
         return false, "Cancelled"
     end
@@ -807,6 +807,7 @@ local function moveToWaypoint(humanoid, root, waypoint, generation, target)
         end)
     end
 
+    -- MoveTo is used only for a waypoint returned by PathfindingService.
     humanoid:MoveTo(waypoint.Position)
 
     local initialDistance = (root.Position - waypoint.Position).Magnitude
@@ -825,6 +826,10 @@ local function moveToWaypoint(humanoid, root, waypoint, generation, target)
         end
         if not targetIsValid(target) then
             return false, "Target lost"
+        end
+        if shouldAbort then
+            local abortReason = shouldAbort()
+            if abortReason then return false, abortReason end
         end
 
         if (root.Position - waypoint.Position).Magnitude <= WAYPOINT_REACHED_DISTANCE then
@@ -845,143 +850,12 @@ local function moveToWaypoint(humanoid, root, waypoint, generation, target)
 end
 
 --==================================================
--- RAYCAST STEERING FALLBACK
--- Used only when PathfindingService cannot find a route or repeated routes stall.
--- It probes knee/head height, checks side clearance, commits to detours briefly,
--- and smooths steering to avoid oscillating against the same obstacle.
+-- PATHFINDING-ONLY MOVEMENT
+-- No direct-to-target walking or raycast steering fallback.
+-- Every movement command is issued for a waypoint from a successful path.
 --==================================================
-local STEER_PROBE_LENGTH = 8
-local STEER_SIDE_PROBE_LENGTH = 5
-local STEER_SIDE_ANGLE = 25
-local STEER_ANGLES = {0, 30, 60, 90, 120, 150}
-local STEER_COMMIT_TIME = 0.9
-local STEER_SIDE_MEMORY = 2.0
-local STEER_SMOOTHING = 0.35
-
-local function directWalk(humanoid, root, target, generation)
-    -- The local character must be excluded from steering raycasts. Without this,
-    -- the rays can detect the player's own body/accessories as an obstacle and
-    -- prevent the fallback from selecting a clear direction.
-    local ignore = {SproutFolder, target}
-    local character = getCharacter()
-    if character then
-        table.insert(ignore, character)
-    end
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr.Character then table.insert(ignore, plr.Character) end
-    end
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = ignore
-    params.IgnoreWater = true
-    params.RespectCanCollide = true
-
-    local function rotate(vector, degrees)
-        return CFrame.Angles(0, math.rad(degrees), 0):VectorToWorldSpace(vector)
-    end
-    local function hit(direction, height, length)
-        return workspace:Raycast(
-            root.Position + Vector3.new(0, height, 0), direction * length, params
-        ) ~= nil
-    end
-    local function lane(direction)
-        return hit(direction, -1.5, STEER_PROBE_LENGTH),
-               hit(direction, 1.5, STEER_PROBE_LENGTH)
-    end
-    local function laneClear(direction)
-        local low, high = lane(direction)
-        if low or high then return false end
-        if hit(rotate(direction, STEER_SIDE_ANGLE), 0, STEER_SIDE_PROBE_LENGTH) then
-            return false
-        end
-        if hit(rotate(direction, -STEER_SIDE_ANGLE), 0, STEER_SIDE_PROBE_LENGTH) then
-            return false
-        end
-        return true
-    end
-
-    local started = os.clock()
-    local lastPosition, lastProgress = root.Position, started
-    local commitDirection, commitUntil = nil, 0
-    local preferredSide, preferredUntil = nil, 0
-    local heading
-
-    while os.clock() - started < 10 do
-        if generation ~= movementGeneration then return false, "Cancelled" end
-        if not root.Parent or humanoid.Health <= 0 then
-            return false, "Character unavailable"
-        end
-        if not targetIsValid(target) then return false, "Target lost" end
-
-        local offset = target.Position - root.Position
-        local toTarget = Vector3.new(offset.X, 0, offset.Z)
-        if toTarget.Magnitude <= TARGET_REACHED_DISTANCE then return true, "Near" end
-        toTarget = toTarget.Unit
-        heading = heading or toTarget
-
-        local now = os.clock()
-        if preferredSide and now > preferredUntil then preferredSide = nil end
-        local desired
-        if commitDirection and now < commitUntil then
-            desired = commitDirection
-        else
-            commitDirection = nil
-            local jumpNow = false
-            for _, degrees in ipairs(STEER_ANGLES) do
-                local sides = degrees == 0 and {1} or
-                    (preferredSide and {preferredSide, -preferredSide} or {1, -1})
-                for _, side in ipairs(sides) do
-                    local direction = rotate(toTarget, degrees * side)
-                    if laneClear(direction) then
-                        desired = direction
-                        if degrees ~= 0 then
-                            commitDirection = direction
-                            commitUntil = now + STEER_COMMIT_TIME
-                            preferredSide = side
-                            preferredUntil = now + STEER_SIDE_MEMORY
-                        end
-                        break
-                    end
-                    if degrees == 0 then
-                        local low, high = lane(direction)
-                        if low and not high then
-                            desired, jumpNow = direction, true
-                            break
-                        end
-                    end
-                end
-                if desired then break end
-            end
-            if not desired then
-                local side = preferredSide or 1
-                desired = rotate(toTarget, 150 * side)
-                commitDirection, commitUntil = desired, now + STEER_COMMIT_TIME
-                preferredSide, preferredUntil = side, now + STEER_SIDE_MEMORY
-            end
-            if jumpNow then humanoid.Jump = true end
-        end
-
-        heading = heading * (1 - STEER_SMOOTHING) + desired * STEER_SMOOTHING
-        heading = heading.Magnitude > 0.1 and heading.Unit or desired
-        humanoid:MoveTo(root.Position + heading * 12)
-
-        if (root.Position - lastPosition).Magnitude >= 1 then
-            lastPosition, lastProgress = root.Position, now
-        elseif now - lastProgress >= 0.8 then
-            humanoid.Jump = true
-            local side = -(preferredSide or 1)
-            preferredSide, preferredUntil = side, now + STEER_SIDE_MEMORY
-            commitDirection = rotate(toTarget, 90 * side)
-            commitUntil = now + 1.2
-            lastProgress = now
-        end
-        task.wait(0.1)
-    end
-    return false, "Steering timeout"
-end
-
 --==================================================
--- PATHFINDING-FIRST MOVEMENT CONTROLLER
+-- PATHFINDING-ONLY MOVEMENT CONTROLLER
 --==================================================
 local function startMovingTo(target)
     if not targetIsValid(target) then return end
@@ -1051,21 +925,12 @@ local function startMovingTo(target)
                     end
 
                     if not path then
-                        movementStatus = "No route (" .. tostring(pathError) .. "); steering around obstacles"
+                        -- Never move toward the Sprout without a computed route.
+                        -- Keep the character stationary and retry path computation.
+                        movementStatus = "No route (" .. tostring(pathError) .. "); retrying pathfinding"
                         lastTargetPosition = nil
-                        local walked, walkReason = directWalk(humanoid, root, target, generation)
-                        if generation ~= movementGeneration then break end
-                        if not targetIsValid(target) then
-                            movementStatus = "Target lost"
-                            break
-                        end
-                        if walked then
-                            -- Re-evaluate distance and compute a fresh route if still outside range.
-                            movementStatus = "Rechecking route"
-                        else
-                            movementStatus = "Retrying path: " .. tostring(walkReason)
-                            task.wait(PATH_RETRY_DELAY)
-                        end
+                        humanoid:MoveTo(root.Position)
+                        task.wait(PATH_RETRY_DELAY)
                     else
                         lastTargetPosition = target.Position
                         currentWaypointIndex = 2
@@ -1104,7 +969,14 @@ local function startMovingTo(target)
 
                             local reached, reason = moveToWaypoint(
                                 humanoid, root, waypoints[waypointIndex],
-                                generation, target
+                                generation, target, function()
+                                    if pathBlocked then return "Path blocked" end
+                                    if lastTargetPosition and
+                                        (target.Position - lastTargetPosition).Magnitude > TARGET_REPATH_DISTANCE then
+                                        return "Target moved"
+                                    end
+                                    return nil
+                                end
                             )
 
                             if not reached then
@@ -1135,12 +1007,12 @@ local function startMovingTo(target)
                         if routeFailed then
                             movementStatus = "Replanning: " .. tostring(failureReason)
                             if failureReason == "Stuck at waypoint" or failureReason == "Waypoint timeout" then
-                                movementStatus = "Stuck - steering around obstacle"
-                                directWalk(humanoid, root, target, generation)
-                                if generation ~= movementGeneration then break end
+                                movementStatus = "Stuck - recalculating obstacle-avoiding path"
                             end
-                            task.wait(0.15)
+                        else
+                            movementStatus = "Route ended - recalculating"
                         end
+                        task.wait(PATH_RETRY_DELAY)
                     end
                 else
                     task.wait(0.15)
