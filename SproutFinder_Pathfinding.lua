@@ -3,9 +3,9 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
-    Fix21: multi-reference ground probe, flower-top deprioritisation,
-           tiny-agent fallback, multi-distance chunking, lifted start.
-           (Fix20 HUD, camera reset, and blacklist removal preserved.)
+    Fix22: field-route fallback with last-mile direct approach for elevated
+           sprouts, fixed failed-goal exclusion return (was always nil),
+           vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
 ]]
 
 --==================================================
@@ -73,7 +73,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix21"
+local SCRIPT_VERSION = "Fix22"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -99,6 +99,13 @@ local hiveStatus = "Checking hive ownership..."
 local currentTarget, pathVizFolder = nil, nil
 local movementEnabled, movementStatus, movementGeneration = true, "Waiting for hive", 0
 local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.35, 12
+-- Fix22: last-mile direct approach + field routing
+local DIRECT_APPROACH_RANGE    = 30    -- max horizontal studs for direct MoveTo
+local DIRECT_APPROACH_HEIGHT   = 12    -- max vertical diff we'll try to reach
+local DIRECT_APPROACH_TIMEOUT  = 3.0   -- seconds before giving up
+local DIRECT_ARRIVE_RADIUS     = 3     -- horizontal studs to consider "at sprout"
+local DIRECT_ARRIVE_VERTICAL   = 2.5   -- vertical studs to consider "at sprout"
+local ELEVATED_THRESHOLD       = 5     -- sprout is "elevated" if this far above ground
 
 --==================================================
 -- NOTIFICATIONS / EXECUTOR FILE FUNCTIONS
@@ -380,6 +387,15 @@ local function getSproutField(pos)
 end
 local function isFieldSelected(n) return allFieldsSelected or selectedFields[n] == true end
 
+-- Fix22: return the field zone object for a sprout
+local function getFieldZoneForSprout(sprout)
+    local name = getSproutField(sprout.Position)
+    for _, z in ipairs(fieldZones) do
+        if z.name == name then return z end
+    end
+    return nil
+end
+
 --==================================================
 -- SPROUT DETECTION
 --==================================================
@@ -633,7 +649,6 @@ local RELAXED_AGENT = {
     AgentRadius=1, AgentHeight=3, AgentCanJump=true,
     AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=6
 }
--- Fix21: squeeze-through agent for dense flower beds
 local TINY_AGENT = {
     AgentRadius=0.5, AgentHeight=2, AgentCanJump=true,
     AgentJumpHeight=14, AgentMaxSlope=85, WaypointSpacing=4
@@ -652,10 +667,6 @@ local function makeRayParams(target)
     rp.IgnoreWater = true; rp.RespectCanCollide = true
     return rp
 end
--- Fix21: accepts a LIST of reference Ys and prefers the hit closest to root
--- level. Fixes floating sprouts (Moon/Supreme) where the ground is >30 studs
--- below the sprout's Y, and avoids returning flower tops when the sprout
--- sits on a collidable flower head.
 local function projectToGround(pos, target, char, refYs, params)
     params = params or makeRayParams(target)
     if type(refYs) == "number" then refYs = {refYs} end
@@ -687,6 +698,104 @@ local function getApproachPositions(tpos, rpos)
     table.sort(c, function(a, b) return flatDistance(a, rpos) < flatDistance(b, rpos) end)
     return c
 end
+
+-- Fix22: is the sprout noticeably above ground (flower top / floating)?
+local function isSproutElevated(sprout, params)
+    params = params or makeRayParams(sprout)
+    local y = sprout.Position.Y + 5
+    for _ = 1, 6 do
+        local r = workspace:Raycast(
+            Vector3.new(sprout.Position.X, y, sprout.Position.Z),
+            Vector3.new(0, -(y + 100), 0),
+            params
+        )
+        if not r then return false end
+        local diff = sprout.Position.Y - r.Position.Y
+        if diff > ELEVATED_THRESHOLD then return true end
+        y = r.Position.Y - 1
+    end
+    return false
+end
+
+-- Fix22: find a walkable point (ground level, near root's Y) inside the
+-- sprout's field. Loops the raycast to skip flower tops and hit real ground.
+local function findGroundNearSprout(sprout, root, params)
+    params = params or makeRayParams(sprout)
+    local function lowestGround(x, z)
+        local y = root.Position.Y + 30
+        for _ = 1, 6 do
+            local r = workspace:Raycast(
+                Vector3.new(x, y, z),
+                Vector3.new(0, -(y + 100), 0),
+                params
+            )
+            if not r then return nil end
+            if math.abs(r.Position.Y - root.Position.Y) <= 10 then
+                return r.Position
+            end
+            y = r.Position.Y - 1
+        end
+        return nil
+    end
+    local candidates = getApproachPositions(sprout.Position, root.Position)
+    for _, cand in ipairs(candidates) do
+        local g = lowestGround(cand.X, cand.Z)
+        if g then return g end
+    end
+    local zone = getFieldZoneForSprout(sprout)
+    if zone then
+        return lowestGround(zone.cf.Position.X, zone.cf.Position.Z)
+    end
+    return nil
+end
+
+-- Fix22: is a direct MoveTo to the sprout safe? (no wall, close enough)
+local function canDirectApproach(sproutPos, rootPos, params)
+    local dy = sproutPos.Y - rootPos.Y
+    if math.abs(dy) > DIRECT_APPROACH_HEIGHT then return false end
+    local flat = Vector3.new(sproutPos.X - rootPos.X, 0, sproutPos.Z - rootPos.Z)
+    if flat.Magnitude > DIRECT_APPROACH_RANGE then return false end
+    if flat.Magnitude < 1 then return true end
+    local hit = workspace:Raycast(
+        rootPos + Vector3.new(0, 1.5, 0),
+        flat.Unit * flat.Magnitude,
+        params
+    )
+    if hit and math.abs(hit.Normal.Y) < 0.4 then return false end
+    return true
+end
+
+-- Fix22: drive the humanoid directly at the sprout (last-mile navigation)
+local function directApproach(sprout, params, gen)
+    local hum, root = getHumanoid(), getRoot()
+    if not hum or not root then return false end
+    local targetXZ = Vector3.new(sprout.Position.X, root.Position.Y, sprout.Position.Z)
+    local startedAt = os.clock()
+    local lastPos, lastProgressAt, lastJumpAt = root.Position, os.clock(), 0
+    while os.clock() - startedAt < DIRECT_APPROACH_TIMEOUT do
+        if gen ~= movementGeneration or not isCurrentRun() then return false end
+        if not targetIsValid(sprout) or not root.Parent or hum.Health <= 0 then return false end
+        local pos = root.Position
+        if flatDistance(pos, sprout.Position) <= DIRECT_ARRIVE_RADIUS
+            and math.abs(pos.Y - sprout.Position.Y) <= DIRECT_ARRIVE_VERTICAL then
+            return true
+        end
+        hum:MoveTo(targetXZ)
+        if os.clock() - lastProgressAt > 0.4
+            and os.clock() - lastJumpAt > 0.6
+            and hum.FloorMaterial ~= Enum.Material.Air then
+            lastJumpAt = os.clock()
+            hum.Jump = true
+        end
+        if (pos - lastPos).Magnitude >= 0.5 then
+            lastPos = pos
+            lastProgressAt = os.clock()
+        end
+        task.wait(0.05)
+    end
+    return false
+end
+
 local function computePath(s, g, settings)
     local p = createPath(settings)
     pcall(function() p.CalculationSecondsTimeout = COMPUTE_TIMEOUT end)
@@ -705,9 +814,9 @@ local function pathLength(w)
     for i = 2, #w do l += (w[i].Position - w[i-1].Position).Magnitude end
     return l
 end
--- Fix21: collect grounded candidates from both reference Ys, sort by distance
--- to root floor (so flower-top and floating-sprout candidates go last), then
--- try strict -> thin -> tiny -> chunk -> alt-start -> probe.
+
+-- Fix22: added field-route pass (4b), fixed failed-goal exclusion return
+-- (5th value was always nil, so `tried` never reached the caller).
 local function findApproachPath(root, target, failedGoals)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
@@ -734,10 +843,10 @@ local function findApproachPath(root, target, failedGoals)
                 (target.Position-root.Position).Magnitude,
                 tostring(workspace.StreamingEnabled), #grounded, table.concat(parts, ", ")))
         end
-        return nil, nil, reason, grounded
+        -- Fix22: 5th return is the failed-goal list (previously always nil)
+        return nil, nil, reason, nil, grounded
     end
 
-    -- Collect all grounded candidates, ordered by closeness to root floor.
     for i = 1, #candidates do
         if #grounded >= MAX_PATH_ATTEMPTS then break end
         local g = projectToGround(candidates[i], target, char, refYs, params)
@@ -755,7 +864,7 @@ local function findApproachPath(root, target, failedGoals)
 
     local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
 
-    -- Pass 1: strict agent -- all attempts (no budget check inside)
+    -- Pass 1: strict agent
     for i = 1, #grounded do
         if succ >= BEST_OF_PATHS then break end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
@@ -779,7 +888,7 @@ local function findApproachPath(root, target, failedGoals)
         record("thin:" .. tostring(err))
     end
 
-    -- Pass 2b: tiny agent (Fix21)
+    -- Pass 2b: tiny agent
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
         if overBudget() then return failure("Timeout") end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
@@ -794,7 +903,7 @@ local function findApproachPath(root, target, failedGoals)
         {"tiny", TINY_AGENT},
     }
 
-    -- Pass 3: multi-distance chunking toward the sprout (Fix21)
+    -- Pass 3: multi-distance chunking
     local off = target.Position - root.Position
     local flat = Vector3.new(off.X, 0, off.Z)
     for _, chunkDist in ipairs({20, 35, 50}) do
@@ -814,7 +923,7 @@ local function findApproachPath(root, target, failedGoals)
         end
     end
 
-    -- Pass 4: alternate start heights (added "lifted" for clipped starts)
+    -- Pass 4: alternate start heights
     local feet = Vector3.new(0, 2.5, 0)
     local starts = {
         {"root", root.Position},
@@ -835,6 +944,29 @@ local function findApproachPath(root, target, failedGoals)
                 return p, p:GetWaypoints(), nil, g[2]
             end
             record("alt-" .. s[1] .. "/" .. g[1] .. ":" .. tostring(err))
+        end
+    end
+
+    -- Pass 4b (Fix22): field route -- path to ground-level point near the
+    -- sprout, then direct-approach. Used when the sprout is on a flower top
+    -- or is otherwise elevated above the navmesh.
+    if not overBudget() then
+        local groundNear = findGroundNearSprout(target, root, params)
+        if groundNear then
+            for _, pass in ipairs(passes) do
+                if overBudget() then break end
+                if not targetIsValid(target) then return nil, nil, "Target disappeared" end
+                local p, err = computePath(root.Position, groundNear, pass[2])
+                if p then
+                    if DEBUG_PATHING then
+                        print("[Sprout Path " .. SCRIPT_VERSION .. "] field route via " .. pass[1])
+                    end
+                    return p, p:GetWaypoints(), nil, groundNear, nil, "field"
+                end
+                record("field-" .. pass[1] .. ":" .. tostring(err))
+            end
+        else
+            record("field:NoGroundNearSprout")
         end
     end
 
@@ -1053,6 +1185,10 @@ local function runDiagnosis()
             flatDistance(root.Position, tgt.Position)))
         sflog("INFO", string.format("status=%s floor=%s",
             movementStatus, tostring(hum.FloorMaterial)))
+        local diagZone = getFieldZoneForSprout(tgt)
+        sflog("INFO", string.format("field=%s elevated=%s",
+            diagZone and diagZone.name or "unknown",
+            tostring(isSproutElevated(tgt, makeRayParams(tgt)))))
         local params = makeRayParams(tgt)
         local refY = tgt.Position.Y
         local refYs = {math.min(tgt.Position.Y, root.Position.Y), tgt.Position.Y}
@@ -1131,11 +1267,20 @@ local function startMovingTo(target)
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
-                local path, wps, perr, goal, tried = findApproachPath(root, target, failedGoals)
+                local path, wps, perr, goal, tried, routeType =
+                    findApproachPath(root, target, failedGoals)
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
                 if not path then
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
+                    -- Fix22: last-resort direct approach if sprout is nearby
+                    if canDirectApproach(target.Position, root.Position, rayParams) then
+                        movementStatus = "Path failed; trying direct approach"
+                        if directApproach(target, rayParams, gen) then
+                            movementStatus = "Reached target"
+                            break
+                        end
+                    end
                     for _, g in ipairs(tried or {}) do table.insert(failedGoals, g) end
                     while #failedGoals > 6 do table.remove(failedGoals, 1) end
                     task.wait(PATH_RETRY_DELAY)
@@ -1146,17 +1291,42 @@ local function startMovingTo(target)
                     movementStatus = "Following path"
                     local followed, reason = followRoute(hum, root, route, gen, target, state)
                     if gen ~= movementGeneration then break end
-                    if followed and reason == "End" and goal then
+
+                    if followed and reason == "End" then
                         local moved = (target.Position - tpp).Magnitude
                         local near = flatDistance(root.Position, target.Position)
-                        if moved > TARGET_REPATH_DISTANCE then movementStatus = "Target moved; replanning"
+                        local vertical = math.abs(root.Position.Y - target.Position.Y)
+                        local atSprout = near <= DIRECT_ARRIVE_RADIUS
+                            and vertical <= DIRECT_ARRIVE_VERTICAL
+
+                        if moved > TARGET_REPATH_DISTANCE then
+                            movementStatus = "Target moved; replanning"
+                        elseif atSprout then
+                            hum:MoveTo(root.Position)
+                            movementStatus = "Reached target"
+                            break
+                        elseif routeType == "field"
+                            or (near <= TARGET_REACHED_DISTANCE and vertical > ELEVATED_THRESHOLD)
+                            or vertical > ELEVATED_THRESHOLD then
+                            -- Fix22: at ground level near the sprout, but sprout
+                            -- is elevated. Use direct approach + jump.
+                            if canDirectApproach(target.Position, root.Position, rayParams) then
+                                movementStatus = "Direct approach (elevated)"
+                                if directApproach(target, rayParams, gen) then
+                                    movementStatus = "Reached target"
+                                    break
+                                end
+                            end
+                            movementStatus = "Approach incomplete; replanning"
+                            if goal then table.insert(failedGoals, goal) end
+                            while #failedGoals > 6 do table.remove(failedGoals, 1) end
                         elseif near <= TARGET_REACHED_DISTANCE then
                             hum:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
                         else
                             movementStatus = "Approach incomplete; replanning"
-                            table.insert(failedGoals, goal)
+                            if goal then table.insert(failedGoals, goal) end
                             while #failedGoals > 6 do table.remove(failedGoals, 1) end
                         end
                     elseif not followed then
