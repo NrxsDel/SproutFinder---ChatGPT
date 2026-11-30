@@ -1,10 +1,22 @@
---[[ BEE SWARM SIMULATOR SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER Delta Android Fix26: Enhanced Pathfinding & Route Reliability.
-Fix26 Improvements:
-- Increased Pathfinding Timeouts: COMPUTE_TIMEOUT raised to 1.2s, PATH_BUDGET_SECONDS raised to 8.0s.
-- Granular Chained Hops: CHAIN_HOP_DISTANCES expanded to {60, 40, 25, 15} studs; CHAIN_MAX_HOPS increased to 18.
-- Deep Ground Projection: Raycast depth for findGroundNearSprout expanded to 160 studs with 8 scan layers and 18-stud vertical margin for elevated sprouts.
-- Enhanced Obstacle Steering: STEER_LEN increased to 10 studs with optimized jump-nudge timing.
-- Expanded Direct Approach: DIRECT_APPROACH_RANGE raised to 35 studs, height tolerance to 16 studs.
+--[[
+    BEE SWARM SIMULATOR
+    SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
+    Delta Android
+
+    Fix25: long routes. If a long direct path fails (Roblox often returns
+           NoPath past a certain distance), short hops are now CHAINED into
+           one long route before moving, instead of walking one short hop and
+           replanning. Every plan logs a [Route] line (kind, waypoints, length).
+    Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
+           replanning after repeated stalls, and a [Stuck] log line that names
+           the object blocking the character (so we can see what it is).
+    Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
+           short, the next-best side is tried; failed-goal list can no longer
+           lock out every approach point; elevated-sprout field route runs
+           earlier; log panel trims old lines.
+    Fix22: field-route fallback with last-mile direct approach for elevated
+           sprouts, fixed failed-goal exclusion return (was always nil),
+           vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
 ]]
 
 --==================================================
@@ -16,63 +28,47 @@ local originalWarn, originalPrint = warn, print
 
 local function sflog(level, ...)
     local parts = {}
-    for i = 1, select('#', ...) do
-        parts[i] = tostring(select(i, ...))
-    end
-    local line = '[' .. level .. '] ' .. table.concat(parts, ' ')
-    line = line:gsub('
-', ''):gsub('
-', ' | ')
+    for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+    local line = "[" .. level .. "] " .. table.concat(parts, " ")
+    line = line:gsub("\r", ""):gsub("\n", " | ")
     table.insert(sfLogLines, line)
-    while #sfLogLines > sfLogLimit do
-        table.remove(sfLogLines, 1)
-    end
-    for _, fn in ipairs(sfLogListeners) do
-        pcall(fn, line)
-    end
-    if level == 'WARN' then
-        originalWarn(...)
-    else
-        originalPrint(...)
-    end
+    while #sfLogLines > sfLogLimit do table.remove(sfLogLines, 1) end
+    for _, fn in ipairs(sfLogListeners) do pcall(fn, line) end
+    if level == "WARN" then originalWarn(...) else originalPrint(...) end
 end
-
-local function warn(...) sflog('WARN', ...) end
-local function print(...) sflog('INFO', ...) end
+local function warn(...) sflog("WARN", ...) end
+local function print(...) sflog("INFO", ...) end
 
 --==================================================
 -- SERVICES
 --==================================================
-local Players = game:GetService('Players')
-local StarterGui = game:GetService('StarterGui')
-local TeleportService = game:GetService('TeleportService')
-local HttpService = game:GetService('HttpService')
-local CoreGui = game:GetService('CoreGui')
-local ReplicatedStorage = game:GetService('ReplicatedStorage')
-local PathfindingService = game:GetService('PathfindingService')
-local VirtualUser = game:GetService('VirtualUser')
-local UserInputService = game:GetService('UserInputService')
+local Players = game:GetService("Players")
+local StarterGui = game:GetService("StarterGui")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
 
 local runEnv = _G
-if type(getgenv) == 'function' then
+if type(getgenv) == "function" then
     local ok, env = pcall(getgenv)
-    if ok and type(env) == 'table' then runEnv = env end
+    if ok and type(env) == "table" then runEnv = env end
 end
 runEnv.__SproutFinderRun = (runEnv.__SproutFinderRun or 0) + 1
 local RUN_ID = runEnv.__SproutFinderRun
-
-local function isCurrentRun()
-    return runEnv.__SproutFinderRun == RUN_ID
-end
+local function isCurrentRun() return runEnv.__SproutFinderRun == RUN_ID end
 
 local Player = Players.LocalPlayer
 local PlaceId = game.PlaceId
-local SproutFolder = workspace:WaitForChild('Sprouts')
-local Honeycombs = workspace:WaitForChild('Honeycombs')
-local ClaimHiveRemote = ReplicatedStorage:WaitForChild('Events'):WaitForChild('ClaimHive')
+local SproutFolder = workspace:WaitForChild("Sprouts")
+local Honeycombs = workspace:WaitForChild("Honeycombs")
+local ClaimHiveRemote = ReplicatedStorage:WaitForChild("Events"):WaitForChild("ClaimHive")
 
 --==================================================
--- SETTINGS & CONSTANTS
+-- SETTINGS
 --==================================================
 local REFRESH_RATE = 0.5
 local AUTO_HOP_DELAY = 5
@@ -84,23 +80,21 @@ local PATH_RETRY_DELAY = 1.5
 local TARGET_REACHED_DISTANCE = 10
 local WAYPOINT_REACHED_DISTANCE = 4
 local TARGET_REPATH_DISTANCE = 6
-
 local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
-local SETTINGS_FILE = 'SproutFinder_FieldSettings.json'
-local SCRIPT_VERSION = 'Fix26'
+local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
+local SCRIPT_VERSION = "Fix25"
 local SHOW_PATH_VISUAL = true
-local SCRIPT_URL = ''
+local SCRIPT_URL = ""
 
 local sproutTypes = {
-    'Sprout', 'Rare Sprout', 'Epic Sprout', 'Legendary Sprout',
-    'Supreme Sprout', 'Moon Sprout', 'Gummy Sprout'
+    "Sprout","Rare Sprout","Epic Sprout","Legendary Sprout",
+    "Supreme Sprout","Moon Sprout","Gummy Sprout"
 }
-
 local priorityOrder = {
-    'Gummy Sprout', 'Moon Sprout', 'Supreme Sprout',
-    'Legendary Sprout', 'Epic Sprout', 'Rare Sprout', 'Sprout'
+    "Gummy Sprout","Moon Sprout","Supreme Sprout",
+    "Legendary Sprout","Epic Sprout","Rare Sprout","Sprout"
 }
 
 --==================================================
@@ -112,37 +106,34 @@ local noSproutSince, previouslyFound, lootGraceActive = os.clock(), false, false
 local selectedFields, allFieldsSelected = {}, true
 local availableFields, fieldZones, selectedTypes, allTypesSelected = {}, {}, {}, true
 local hiveClaimed, hiveClaiming, currentHive = false, false, nil
-local hiveStatus = 'Checking hive ownership...'
+local hiveStatus = "Checking hive ownership..."
 local currentTarget, pathVizFolder = nil, nil
-local movementEnabled, movementStatus, movementGeneration = true, 'Waiting for hive', 0
-local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.30, 12
-
--- Direct approach settings (Enhanced in Fix26)
-local DIRECT_APPROACH_RANGE = 35    -- max horizontal studs for direct MoveTo
-local DIRECT_APPROACH_HEIGHT = 16   -- max vertical diff to attempt direct approach
-local DIRECT_APPROACH_TIMEOUT = 3.5 -- seconds before giving up
-local DIRECT_ARRIVE_RADIUS = 3     -- horizontal studs to consider at sprout
-local DIRECT_ARRIVE_VERTICAL = 2.5 -- vertical studs to consider at sprout
-local ELEVATED_THRESHOLD = 5       -- sprout is elevated if this far above ground
+local movementEnabled, movementStatus, movementGeneration = true, "Waiting for hive", 0
+local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.35, 12
+-- Fix22: last-mile direct approach + field routing
+local DIRECT_APPROACH_RANGE    = 30    -- max horizontal studs for direct MoveTo
+local DIRECT_APPROACH_HEIGHT   = 12    -- max vertical diff we'll try to reach
+local DIRECT_APPROACH_TIMEOUT  = 3.0   -- seconds before giving up
+local DIRECT_ARRIVE_RADIUS     = 3     -- horizontal studs to consider "at sprout"
+local DIRECT_ARRIVE_VERTICAL   = 2.5   -- vertical studs to consider "at sprout"
+local ELEVATED_THRESHOLD       = 5     -- sprout is "elevated" if this far above ground
 
 --==================================================
 -- NOTIFICATIONS / EXECUTOR FILE FUNCTIONS
 --==================================================
 local function notify(message)
     pcall(function()
-        StarterGui:SetCore('SendNotification', {
-            Title = 'Sprout Finder',
-            Text = tostring(message),
-            Duration = 5
+        StarterGui:SetCore("SendNotification", {
+            Title = "Sprout Finder", Text = tostring(message), Duration = 5
         })
     end)
 end
 
 local function getExecutorFunction(name)
     local env
-    if type(getgenv) == 'function' then pcall(function() env = getgenv() end) end
-    if env and type(env[name]) == 'function' then return env[name] end
-    if type(_G[name]) == 'function' then return _G[name] end
+    if type(getgenv) == "function" then pcall(function() env = getgenv() end) end
+    if env and type(env[name]) == "function" then return env[name] end
+    if type(_G[name]) == "function" then return _G[name] end
     return nil
 end
 
@@ -153,50 +144,45 @@ local idledConnection = Player.Idled:Connect(function()
     end)
 end)
 
-local queueOnTeleportFunction = getExecutorFunction('queue_on_teleport') or getExecutorFunction('queueonteleport') or (type(queue_on_teleport) == 'function' and queue_on_teleport) or nil
+local queueOnTeleportFunction = getExecutorFunction("queue_on_teleport")
+    or getExecutorFunction("queueonteleport")
+    or (type(queue_on_teleport) == "function" and queue_on_teleport) or nil
 local reloadWarned = false
 
 local function queueReload()
-    if SCRIPT_URL == '' then
+    if SCRIPT_URL == "" then
         if not reloadWarned then
             reloadWarned = true
-            notify('Auto-reload is off. Set SCRIPT_URL, or use Delta auto-execute.')
+            notify("Auto-reload is off. Set SCRIPT_URL, or use Delta's auto-execute.")
         end
         return
     end
     if not queueOnTeleportFunction then
         if not reloadWarned then
             reloadWarned = true
-            notify('queue_on_teleport isn't available in this executor.')
+            notify("queue_on_teleport isn't available in this executor.")
         end
         return
     end
     pcall(function()
         queueOnTeleportFunction(string.format(
-            'loadstring(game:HttpGet(%s?v= .. os.time()))()', SCRIPT_URL
-        ))
+            'loadstring(game:HttpGet("%s?v=" .. os.time()))()', SCRIPT_URL))
     end)
 end
 
-local isfileFunction = getExecutorFunction('isfile')
-local readfileFunction = getExecutorFunction('readfile')
-local writefileFunction = getExecutorFunction('writefile')
+local isfileFunction = getExecutorFunction("isfile")
+local readfileFunction = getExecutorFunction("readfile")
+local writefileFunction = getExecutorFunction("writefile")
 
 --==================================================
 -- FIELD EXCLUSIONS
 --==================================================
 local excludedFields = {
-    bluebrickfield = true, hubfield = true, mixedbrickfield = true,
-    redbrickfield = true, whitebrickfield = true, antfield = true
+    bluebrickfield=true, hubfield=true, mixedbrickfield=true,
+    redbrickfield=true, whitebrickfield=true, antfield=true
 }
-
-local function normalizeFieldName(n)
-    return string.lower(n):gsub('[%s*%-]', '')
-end
-
-local function isExcludedField(n)
-    return excludedFields[normalizeFieldName(n)] == true
-end
+local function normalizeFieldName(n) return string.lower(n):gsub("[%s_%-]", "") end
+local function isExcludedField(n) return excludedFields[normalizeFieldName(n)] == true end
 
 --==================================================
 -- PERSISTENT SETTINGS
@@ -207,21 +193,17 @@ local function saveSettings()
     for n, s in pairs(selectedFields) do
         if s and not isExcludedField(n) then table.insert(sf, n) end
     end
-    for n, s in pairs(selectedTypes) do
-        if s then table.insert(st, n) end
-    end
+    for n, s in pairs(selectedTypes) do if s then table.insert(st, n) end end
     local settings = {
         version = 4,
-        allFieldsSelected = allFieldsSelected,
-        selectedFields = sf,
-        allTypesSelected = allTypesSelected,
-        selectedTypes = st,
+        allFieldsSelected = allFieldsSelected, selectedFields = sf,
+        allTypesSelected = allTypesSelected, selectedTypes = st,
         priorityOrder = priorityOrder
     }
     local ok, err = pcall(function()
         writefileFunction(SETTINGS_FILE, HttpService:JSONEncode(settings))
     end)
-    if not ok then warn('[Sprout Finder] Save failed:', err) end
+    if not ok then warn("[Sprout Finder] Save failed:", err) end
     return ok
 end
 
@@ -233,27 +215,26 @@ local function loadSettings()
     local ok, settings = pcall(function()
         return HttpService:JSONDecode(readfileFunction(SETTINGS_FILE))
     end)
-    if not ok or type(settings) ~= 'table' then
-        notify('Saved settings could not be loaded.')
+    if not ok or type(settings) ~= "table" then
+        notify("Saved settings could not be loaded.")
         return
     end
     allFieldsSelected = settings.allFieldsSelected ~= false
     allTypesSelected = settings.allTypesSelected ~= false
-    table.clear(selectedFields)
-    table.clear(selectedTypes)
-    if type(settings.selectedFields) == 'table' then
+    table.clear(selectedFields); table.clear(selectedTypes)
+    if type(settings.selectedFields) == "table" then
         for _, n in ipairs(settings.selectedFields) do
-            if type(n) == 'string' and not isExcludedField(n) then selectedFields[n] = true end
+            if type(n) == "string" and not isExcludedField(n) then selectedFields[n] = true end
         end
     end
-    if type(settings.selectedTypes) == 'table' then
+    if type(settings.selectedTypes) == "table" then
         for _, n in ipairs(settings.selectedTypes) do
             for _, v in ipairs(sproutTypes) do
                 if n == v then selectedTypes[n] = true end
             end
         end
     end
-    if type(settings.priorityOrder) == 'table' then
+    if type(settings.priorityOrder) == "table" then
         local r, seen = {}, {}
         for _, n in ipairs(settings.priorityOrder) do
             for _, v in ipairs(sproutTypes) do
@@ -265,7 +246,7 @@ local function loadSettings()
         end
         priorityOrder = r
     end
-    notify('Previous settings restored.')
+    notify("Previous settings restored.")
 end
 loadSettings()
 
@@ -273,75 +254,70 @@ loadSettings()
 -- HIVE CLAIMING
 --==================================================
 local function getHiveOwner(h)
-    local o = h and h:FindFirstChild('Owner')
-    if o and o:IsA('ObjectValue') then return o.Value end
+    local o = h and h:FindFirstChild("Owner")
+    if o and o:IsA("ObjectValue") then return o.Value end
     return nil
 end
-
 local function getHiveID(h)
-    local i = h and h:FindFirstChild('HiveID')
-    if i and (i:IsA('IntValue') or i:IsA('NumberValue')) then return i.Value end
+    local i = h and h:FindFirstChild("HiveID")
+    if i and (i:IsA("IntValue") or i:IsA("NumberValue")) then return i.Value end
     return nil
 end
-
 local function findOwnedHive()
     for _, h in ipairs(Honeycombs:GetChildren()) do
         if getHiveOwner(h) == Player then return h end
     end
     return nil
 end
-
 local function findAvailableHive()
     for _, h in ipairs(Honeycombs:GetChildren()) do
-        local o = h:FindFirstChild('Owner')
+        local o = h:FindFirstChild("Owner")
         local id = getHiveID(h)
-        if o and o:IsA('ObjectValue') and o.Value == nil and type(id) == 'number' then
+        if o and o:IsA("ObjectValue") and o.Value == nil and type(id) == "number" then
             return h, id
         end
     end
     return nil, nil
 end
-
 local function updateHiveOwnership()
     local owned = findOwnedHive()
     if owned then
         currentHive, hiveClaimed = owned, true
-        hiveStatus = 'Hive claimed: ' .. owned.Name
+        hiveStatus = "Hive claimed: " .. owned.Name
         return true
     end
     currentHive, hiveClaimed = nil, false
     return false
 end
-
 local function claimHive(hive, hiveID)
     if not hive or hiveID == nil then return false end
     if getHiveOwner(hive) ~= nil then return getHiveOwner(hive) == Player end
-    hiveStatus = 'Claiming ' .. hive.Name .. '...'
-    notify('Attempting to claim ' .. hive.Name .. '...')
+    hiveStatus = "Claiming " .. hive.Name .. "..."
+    notify("Attempting to claim " .. hive.Name .. "...")
     local ok, err = pcall(function() ClaimHiveRemote:FireServer(hiveID) end)
     if not ok then
-        warn('[Hive Claim] Remote request failed:', err)
-        hiveStatus = 'Claim request failed'
+        warn("[Hive Claim] Remote request failed:", err)
+        hiveStatus = "Claim request failed"
         return false
     end
     local started = os.clock()
     while os.clock() - started < HIVE_CONFIRM_TIMEOUT do
         if getHiveOwner(hive) == Player then
             currentHive, hiveClaimed = hive, true
-            hiveStatus = 'Hive claimed: ' .. hive.Name
-            notify('Successfully claimed ' .. hive.Name .. '!')
+            hiveStatus = "Hive claimed: " .. hive.Name
+            notify("Successfully claimed " .. hive.Name .. "!")
             return true
         end
         local owned = findOwnedHive()
         if owned then
             currentHive, hiveClaimed = owned, true
-            hiveStatus = 'Hive claimed: ' .. owned.Name
-            notify('Hive ownership confirmed!')
+            hiveStatus = "Hive claimed: " .. owned.Name
+            notify("Hive ownership confirmed!")
             return true
         end
         task.wait(0.25)
     end
-    hiveStatus = 'Claim not confirmed'
+    hiveStatus = "Claim not confirmed"
     return false
 end
 
@@ -353,10 +329,10 @@ task.spawn(function()
             hiveClaiming = true
             local h, id = findAvailableHive()
             if h and id then
-                hiveStatus = 'Available hive found: ' .. h.Name
+                hiveStatus = "Available hive found: " .. h.Name
                 claimHive(h, id)
             else
-                hiveStatus = 'All hives occupied - waiting'
+                hiveStatus = "All hives occupied - waiting"
                 task.wait(HIVE_RETRY_DELAY)
             end
             hiveClaiming = false
@@ -369,47 +345,43 @@ end)
 -- FIELD ZONE DETECTION
 --==================================================
 local function getZoneBounds(zone)
-    if zone:IsA('BasePart') then return zone.CFrame, zone.Size end
-    if zone:IsA('Model') then
+    if zone:IsA("BasePart") then return zone.CFrame, zone.Size end
+    if zone:IsA("Model") then
         local ok, cf, size = pcall(function() return zone:GetBoundingBox() end)
         if ok then return cf, size end
     end
-    local minX, minY, minZ = math.huge, math.huge, math.huge
-    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    local minX,minY,minZ = math.huge,math.huge,math.huge
+    local maxX,maxY,maxZ = -math.huge,-math.huge,-math.huge
     local found = false
     for _, p in ipairs(zone:GetDescendants()) do
-        if p:IsA('BasePart') then
+        if p:IsA("BasePart") then
             found = true
-            local h, pos = p.Size / 2, p.Position
-            minX = math.min(minX, pos.X - h.X); minY = math.min(minY, pos.Y - h.Y); minZ = math.min(minZ, pos.Z - h.Z)
-            maxX = math.max(maxX, pos.X + h.X); maxY = math.max(maxY, pos.Y + h.Y); maxZ = math.max(maxZ, pos.Z + h.Z)
+            local h, pos = p.Size/2, p.Position
+            minX = math.min(minX, pos.X-h.X); minY = math.min(minY, pos.Y-h.Y); minZ = math.min(minZ, pos.Z-h.Z)
+            maxX = math.max(maxX, pos.X+h.X); maxY = math.max(maxY, pos.Y+h.Y); maxZ = math.max(maxZ, pos.Z+h.Z)
         end
     end
     if not found then return nil, nil end
-    local c = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
-    local s = Vector3.new(maxX - minX, maxY - minY, maxZ - minZ)
+    local c = Vector3.new((minX+maxX)/2,(minY+maxY)/2,(minZ+maxZ)/2)
+    local s = Vector3.new(maxX-minX, maxY-minY, maxZ-minZ)
     return CFrame.new(c), s
 end
 
 local function loadFieldZones()
-    table.clear(availableFields)
-    table.clear(fieldZones)
-    local folder = workspace:FindFirstChild('FlowerZones') or workspace:WaitForChild('FlowerZones', 15)
-    if not folder then
-        notify('FlowerZones folder not found!')
-        return
-    end
+    table.clear(availableFields); table.clear(fieldZones)
+    local folder = workspace:FindFirstChild("FlowerZones") or workspace:WaitForChild("FlowerZones", 15)
+    if not folder then notify("FlowerZones folder not found!") return end
     for _, zone in ipairs(folder:GetChildren()) do
         if not isExcludedField(zone.Name) then
             local cf, size = getZoneBounds(zone)
             if cf and size then
                 table.insert(availableFields, zone.Name)
-                table.insert(fieldZones, { name = zone.Name, cf = cf, size = size })
+                table.insert(fieldZones, {name=zone.Name, cf=cf, size=size})
             end
         end
     end
     table.sort(availableFields)
-    notify('Loaded ' .. #availableFields .. ' fields.')
+    notify("Loaded " .. #availableFields .. " fields.")
 end
 
 local function getSproutField(pos)
@@ -417,18 +389,16 @@ local function getSproutField(pos)
     for _, z in ipairs(fieldZones) do
         local p = z.cf:PointToObjectSpace(pos)
         local s = z.size
-        if math.abs(p.X) <= s.X / 2 + 1 and math.abs(p.Y) <= s.Y / 2 + 5 and math.abs(p.Z) <= s.Z / 2 + 1 then
-            local vol = s.X * s.Y * s.Z
+        if math.abs(p.X) <= s.X/2+1 and math.abs(p.Y) <= s.Y/2+5 and math.abs(p.Z) <= s.Z/2+1 then
+            local vol = s.X*s.Y*s.Z
             if vol < smallest then smallest, best = vol, z.name end
         end
     end
-    return best or 'Unknown'
+    return best or "Unknown"
 end
+local function isFieldSelected(n) return allFieldsSelected or selectedFields[n] == true end
 
-local function isFieldSelected(n)
-    return allFieldsSelected or selectedFields[n] == true
-end
-
+-- Fix22: return the field zone object for a sprout
 local function getFieldZoneForSprout(sprout)
     local name = getSproutField(sprout.Position)
     for _, z in ipairs(fieldZones) do
@@ -440,52 +410,45 @@ end
 --==================================================
 -- SPROUT DETECTION
 --==================================================
-local function isSprout(o)
-    return o:IsA('BasePart') and o:FindFirstChild('GrowthStep') ~= nil
-end
-
+local function isSprout(o) return o:IsA("BasePart") and o:FindFirstChild("GrowthStep") ~= nil end
 local function getBillboardText(s)
-    local gp = s:FindFirstChild('GuiPos')
-    local g = gp and gp:FindFirstChild('Gui')
-    local f = g and g:FindFirstChild('Frame')
-    local l = f and f:FindFirstChild('TextLabel')
-    return l and l.Text or 'Unknown'
+    local gp = s:FindFirstChild("GuiPos"); local g = gp and gp:FindFirstChild("Gui")
+    local f = g and g:FindFirstChild("Frame"); local l = f and f:FindFirstChild("TextLabel")
+    return l and l.Text or "Unknown"
 end
-
 local function getGrowth(s)
-    local g = s:FindFirstChild('GrowthStep')
-    return g and tostring(g.Value) or 'Unknown'
+    local g = s:FindFirstChild("GrowthStep")
+    return g and tostring(g.Value) or "Unknown"
 end
-
 local function getSproutType(s)
     local hue, sat, val = s.Color:ToHSV()
     local mat, trans = s.Material, s.Transparency
-    local light = s:FindFirstChild('PointLight')
-    local glow = mat == Enum.Material.Neon or (light and light:IsA('PointLight') and light.Enabled)
-    if (hue >= 0.88 or hue <= 0.04) and (trans > 0.05 or mat == Enum.Material.Glass) then return 'Gummy Sprout' end
-    if sat <= 0.13 and val >= 0.45 and val <= 0.9 then return 'Rare Sprout' end
-    if hue >= 0.075 and hue <= 0.17 and sat >= 0.3 then return 'Epic Sprout' end
-    if hue >= 0.38 and hue <= 0.52 and sat >= 0.2 then return 'Legendary Sprout' end
-    if hue >= 0.52 and hue <= 0.69 and sat >= 0.2 and glow then return 'Moon Sprout' end
-    if hue >= 0.18 and hue <= 0.39 and sat >= 0.2 then return glow and 'Supreme Sprout' or 'Sprout' end
-    return 'Unknown'
+    local light = s:FindFirstChild("PointLight")
+    local glow = mat == Enum.Material.Neon or (light and light:IsA("PointLight") and light.Enabled)
+    if (hue >= 0.88 or hue <= 0.04) and (trans > 0.05 or mat == Enum.Material.Glass) then return "Gummy Sprout" end
+    if sat <= 0.13 and val >= 0.45 and val <= 0.9 then return "Rare Sprout" end
+    if hue >= 0.075 and hue <= 0.17 and sat >= 0.3 then return "Epic Sprout" end
+    if hue >= 0.38 and hue <= 0.52 and sat >= 0.2 then return "Legendary Sprout" end
+    if hue >= 0.52 and hue <= 0.69 and sat >= 0.2 and glow then return "Moon Sprout" end
+    if hue >= 0.18 and hue <= 0.39 and sat >= 0.2 then return glow and "Supreme Sprout" or "Sprout" end
+    return "Unknown"
 end
-
-local function isTypeSelected(n)
-    return allTypesSelected or selectedTypes[n] == true
-end
+local function isTypeSelected(n) return allTypesSelected or selectedTypes[n] == true end
 
 --==================================================
 -- CHARACTER HELPERS
 --==================================================
 local function getCharacter() return Player.Character end
-local function getHumanoid() local c = getCharacter(); return c and c:FindFirstChildOfClass('Humanoid') end
-local function getRoot() local c = getCharacter(); return c and c:FindFirstChild('HumanoidRootPart') end
-
+local function getHumanoid()
+    local c = getCharacter(); return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function getRoot()
+    local c = getCharacter(); return c and c:FindFirstChild("HumanoidRootPart")
+end
 local function resetCharacter()
     local h = getHumanoid()
     if h and h.Health > 0 then
-        notify('Looting finished! Resetting character...')
+        notify("Looting finished! Resetting character...")
         pcall(function() h.Health = 0 end)
         task.wait(1)
     end
@@ -513,23 +476,26 @@ end
 local function getCameraDiagnostic()
     local cam = workspace.CurrentCamera
     local root = getRoot()
-    local mode = '?'
-    pcall(function() mode = tostring(Player.CameraMode):gsub('Enum%.CameraMode%.', '') end)
+    local mode = "?"
+    pcall(function() mode = tostring(Player.CameraMode):gsub("Enum%.CameraMode%.", "") end)
     local zoom = Player.CameraMaxZoomDistance
-    local ctype = cam and tostring(cam.CameraType):gsub('Enum%.CameraType%.', '') or 'nil'
-    local subject = 'nil'
+    local ctype = cam and tostring(cam.CameraType):gsub("Enum%.CameraType%.", "") or "nil"
+    local subject = "nil"
     if cam and cam.CameraSubject then
-        subject = cam.CameraSubject:IsA('Humanoid') and 'Humanoid' or cam.CameraSubject.Name
+        subject = cam.CameraSubject:IsA("Humanoid") and "Humanoid" or cam.CameraSubject.Name
     end
-    local offset = '?'
+    local offset = "?"
     local hum = getHumanoid()
     if hum then
         local o = hum.CameraOffset
-        offset = string.format('(%.1f,%.1f,%.1f)', o.X, o.Y, o.Z)
+        offset = string.format("(%.1f,%.1f,%.1f)", o.X, o.Y, o.Z)
     end
     local camDist = -1
-    if cam and root then camDist = (cam.CFrame.Position - root.Position).Magnitude end
-    return string.format('camera: mode=%s type=%s zoomMax=%.1f subject=%s offset=%s camDist=%.1f',
+    if cam and root then
+        camDist = (cam.CFrame.Position - root.Position).Magnitude
+    end
+    return string.format(
+        "camera: mode=%s type=%s zoomMax=%.1f subject=%s offset=%s camDist=%.1f",
         mode, ctype, zoom, subject, offset, camDist)
 end
 
@@ -542,20 +508,16 @@ local function getEligibleSprouts()
         if isSprout(o) then
             local f, t = getSproutField(o.Position), getSproutType(o)
             if isFieldSelected(f) and isTypeSelected(t) then
-                table.insert(r, { instance = o, field = f, type = t, position = o.Position })
+                table.insert(r, {instance=o, field=f, type=t, position=o.Position})
             end
         end
     end
     return r
 end
-
 local function getPriorityIndex(t)
-    for i, n in ipairs(priorityOrder) do
-        if n == t then return i end
-    end
+    for i, n in ipairs(priorityOrder) do if n == t then return i end end
     return math.huge
 end
-
 local function chooseTarget()
     if not updateHiveOwnership() then return nil end
     local root = getRoot(); if not root then return nil end
@@ -579,38 +541,33 @@ local function removeESP(s)
     if d.billboard then d.billboard:Destroy() end
     Tracked[s] = nil
 end
-
-local function createESP(s, field, type)
+local function createESP(s, field, type_)
     if Tracked[s] or not isSprout(s) then return end
     local ok, result = pcall(function()
-        local h = Instance.new('Highlight')
-        h.Adornee = s; h.FillColor = ESP_COLOR; h.OutlineColor = Color3.new(1, 1, 1)
+        local h = Instance.new("Highlight")
+        h.Adornee = s; h.FillColor = ESP_COLOR; h.OutlineColor = Color3.new(1,1,1)
         h.FillTransparency = 0.65; h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         h.Parent = s
-        local b = Instance.new('BillboardGui')
+        local b = Instance.new("BillboardGui")
         b.Adornee = s; b.Size = UDim2.fromOffset(250, 105)
         b.StudsOffset = Vector3.new(0, 4, 0); b.AlwaysOnTop = true; b.Parent = s
-        local l = Instance.new('TextLabel')
+        local l = Instance.new("TextLabel")
         l.Size = UDim2.fromScale(1, 1); l.BackgroundTransparency = 0.2
-        l.BackgroundColor3 = Color3.fromRGB(15, 20, 15); l.TextColor3 = Color3.new(1, 1, 1)
+        l.BackgroundColor3 = Color3.fromRGB(15,20,15); l.TextColor3 = Color3.new(1,1,1)
         l.TextStrokeTransparency = 0; l.TextScaled = true; l.Font = Enum.Font.GothamBold
         l.Parent = b
-        Tracked[s] = { highlight = h, billboard = b, label = l, field = field, type = type }
+        Tracked[s] = {highlight=h, billboard=b, label=l, field=field, type=type_}
     end)
-    if not ok then warn('[Sprout Finder] ESP error:', result) end
+    if not ok then warn("[Sprout Finder] ESP error:", result) end
 end
-
 local function updateESP(s, d)
     if not s.Parent then removeESP(s); return end
     local root = getRoot()
     local dist = root and (s.Position - root.Position).Magnitude or 0
-    d.label.Text = d.type .. '
-' .. getBillboardText(s) .. ' | Growth: ' .. getGrowth(s) ..
-        '
-Field: ' .. d.field .. '
-Distance: ' .. string.format('%.1f', dist) .. ' studs'
+    d.label.Text = d.type .. "\n" .. getBillboardText(s) ..
+        " | Growth: " .. getGrowth(s) .. "\nField: " .. d.field ..
+        "\nDistance: " .. string.format("%.1f", dist) .. " studs"
 end
-
 local function scan()
     local found = false
     for _, o in ipairs(SproutFolder:GetChildren()) do
@@ -622,9 +579,7 @@ local function scan()
                 if not Tracked[o] then createESP(o, f, t) end
                 local d = Tracked[o]
                 if d then d.field, d.type = f, t; updateESP(o, d) end
-            else
-                removeESP(o)
-            end
+            else removeESP(o) end
         end
     end
     for s in pairs(Tracked) do
@@ -636,26 +591,24 @@ end
 --==================================================
 -- ROUTE VISUALISATION
 --==================================================
-local VIZ_PATH = Color3.fromRGB(0, 255, 100)
-local VIZ_JUMP = Color3.fromRGB(255, 220, 0)
-local VIZ_GOAL = Color3.fromRGB(255, 255, 255)
+local VIZ_PATH = Color3.fromRGB(0,255,100)
+local VIZ_JUMP = Color3.fromRGB(255,220,0)
+local VIZ_GOAL = Color3.fromRGB(255,255,255)
 
 local function getPathVizFolder()
     if pathVizFolder and pathVizFolder.Parent then return pathVizFolder end
-    local old = workspace:FindFirstChild('SproutFinderPathViz')
+    local old = workspace:FindFirstChild("SproutFinderPathViz")
     if old then old:Destroy() end
-    pathVizFolder = Instance.new('Folder')
-    pathVizFolder.Name = 'SproutFinderPathViz'
+    pathVizFolder = Instance.new("Folder")
+    pathVizFolder.Name = "SproutFinderPathViz"
     pathVizFolder.Parent = workspace
     return pathVizFolder
 end
-
 local function clearPathViz()
     if pathVizFolder then pcall(function() pathVizFolder:ClearAllChildren() end) end
 end
-
 local function vizPart(size, cf, col, shape)
-    local p = Instance.new('Part')
+    local p = Instance.new("Part")
     p.Anchored = true; p.CanCollide = false; p.CanTouch = false; p.CanQuery = false
     p.CastShadow = false; p.Material = Enum.Material.Neon
     p.Color = col; p.Size = size
@@ -663,17 +616,14 @@ local function vizPart(size, cf, col, shape)
     p.CFrame = cf; p.Parent = getPathVizFolder()
     return p
 end
-
 local function drawLine(a, b, c)
     local d = b - a; local l = d.Magnitude
     if l < 0.2 then return end
-    vizPart(Vector3.new(0.3, 0.3, l), CFrame.lookAt(a + d / 2, b), c)
+    vizPart(Vector3.new(0.3,0.3,l), CFrame.lookAt(a + d/2, b), c)
 end
-
 local function drawDot(pos, c, s)
-    vizPart(Vector3.new(s, s, s), CFrame.new(pos), c, Enum.PartType.Ball)
+    vizPart(Vector3.new(s,s,s), CFrame.new(pos), c, Enum.PartType.Ball)
 end
-
 local function drawRoute(route, col)
     if not SHOW_PATH_VISUAL then return end
     pcall(function()
@@ -681,7 +631,7 @@ local function drawRoute(route, col)
         local lift = Vector3.new(0, 0.6, 0)
         for i = 1, #route do
             local pos = route[i].Position + lift
-            if i > 1 then drawLine(route[i - 1].Position + lift, pos, col) end
+            if i > 1 then drawLine(route[i-1].Position + lift, pos, col) end
             local isJump = route[i].Action == Enum.PathWaypointAction.Jump
             drawDot(pos, isJump and VIZ_JUMP or col, isJump and 1.2 or 0.8)
         end
@@ -689,50 +639,41 @@ local function drawRoute(route, col)
         if last then drawDot(last.Position + lift, VIZ_GOAL, 1.6) end
     end)
 end
-
 local function stopMovement()
     clearPathViz(); movementGeneration += 1
-    currentTarget, movementStatus = nil, 'Idle'
+    currentTarget, movementStatus = nil, "Idle"
     local h, r = getHumanoid(), getRoot()
     if h and r then pcall(function() h:MoveTo(r.Position) end) end
 end
-
-local function targetIsValid(t)
-    return t ~= nil and t.Parent == SproutFolder and isSprout(t)
-end
+local function targetIsValid(t) return t ~= nil and t.Parent == SproutFolder and isSprout(t) end
 
 --==================================================
--- PATHFINDING (Enhanced in Fix26)
+-- PATHFINDING
 --==================================================
--- Extended timeouts & parameters for complex terrains
-local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 1.2, 8.0
-
+local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 0.6, 5.0
 local STRICT_AGENT = {
-    AgentRadius = AGENT_RADIUS, AgentHeight = AGENT_HEIGHT,
-    AgentCanJump = AGENT_CAN_JUMP, AgentJumpHeight = AGENT_JUMP_HEIGHT,
-    AgentMaxSlope = AGENT_MAX_SLOPE, WaypointSpacing = 10
+    AgentRadius=AGENT_RADIUS, AgentHeight=AGENT_HEIGHT,
+    AgentCanJump=AGENT_CAN_JUMP, AgentJumpHeight=AGENT_JUMP_HEIGHT,
+    AgentMaxSlope=AGENT_MAX_SLOPE, WaypointSpacing=10
 }
 local RELAXED_AGENT = {
-    AgentRadius = 1, AgentHeight = 3, AgentCanJump = true,
-    AgentJumpHeight = 12, AgentMaxSlope = 70, WaypointSpacing = 6
+    AgentRadius=1, AgentHeight=3, AgentCanJump=true,
+    AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=6
 }
 local TINY_AGENT = {
-    AgentRadius = 0.5, AgentHeight = 2, AgentCanJump = true,
-    AgentJumpHeight = 14, AgentMaxSlope = 85, WaypointSpacing = 4
+    AgentRadius=0.5, AgentHeight=2, AgentCanJump=true,
+    AgentJumpHeight=14, AgentMaxSlope=85, WaypointSpacing=4
 }
+-- Fix24: wider/taller margin, used after repeated stalls so routes keep away
+-- from walls and tight gaps.
 local WIDE_AGENT = {
-    AgentRadius = 3.5, AgentHeight = 6, AgentCanJump = true,
-    AgentJumpHeight = 8, AgentMaxSlope = 45, WaypointSpacing = 8
+    AgentRadius=3.5, AgentHeight=6, AgentCanJump=true,
+    AgentJumpHeight=8, AgentMaxSlope=45, WaypointSpacing=8
 }
-
 local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
-
-local function flatDistance(a, b)
-    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
-end
-
+local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
 local function makeRayParams(target)
-    local ignore = { SproutFolder, target }
+    local ignore = {SproutFolder, target}
     if pathVizFolder then table.insert(ignore, pathVizFolder) end
     for _, p in ipairs(Players:GetPlayers()) do
         if p.Character then table.insert(ignore, p.Character) end
@@ -743,19 +684,18 @@ local function makeRayParams(target)
     rp.IgnoreWater = true; rp.RespectCanCollide = true
     return rp
 end
-
 local function projectToGround(pos, target, char, refYs, params)
     params = params or makeRayParams(target)
-    if type(refYs) == 'number' then refYs = { refYs } end
-    local root = char and char:FindFirstChild('HumanoidRootPart')
-    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if type(refYs) == "number" then refYs = {refYs} end
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not root or not hum then return nil end
     local rh = hum.HipHeight + root.Size.Y / 2
     local best, bestScore
     for _, refY in ipairs(refYs) do
         local origin = Vector3.new(pos.X, refY + 20, pos.Z)
-        local r = workspace:Raycast(origin, Vector3.new(0, -140, 0), params)
-        if r and math.abs(r.Position.Y - refY) <= 35 then
+        local r = workspace:Raycast(origin, Vector3.new(0, -120, 0), params)
+        if r and math.abs(r.Position.Y - refY) <= 30 then
             local score = math.abs(r.Position.Y - root.Position.Y)
             if not best or score < bestScore then
                 best = r.Position + Vector3.new(0, rh + 0.15, 0)
@@ -765,25 +705,25 @@ local function projectToGround(pos, target, char, refYs, params)
     end
     return best
 end
-
 local function getApproachPositions(tpos, rpos)
-    local c = { tpos }
+    local c = {tpos}
     for i = 0, 7 do
-        local a = (math.pi * 2 * i) / 8
+        local a = (math.pi*2*i)/8
         local d = Vector3.new(math.cos(a), 0, math.sin(a))
-        for _, r in ipairs({ 4, 8 }) do table.insert(c, tpos + d * r) end
+        for _, r in ipairs({4, 8}) do table.insert(c, tpos + d*r) end
     end
     table.sort(c, function(a, b) return flatDistance(a, rpos) < flatDistance(b, rpos) end)
     return c
 end
 
+-- Fix22: is the sprout noticeably above ground (flower top / floating)?
 local function isSproutElevated(sprout, params)
     params = params or makeRayParams(sprout)
     local y = sprout.Position.Y + 5
     for _ = 1, 6 do
         local r = workspace:Raycast(
             Vector3.new(sprout.Position.X, y, sprout.Position.Z),
-            Vector3.new(0, -(y + 120), 0),
+            Vector3.new(0, -(y + 100), 0),
             params
         )
         if not r then return false end
@@ -794,26 +734,26 @@ local function isSproutElevated(sprout, params)
     return false
 end
 
--- Enhanced in Fix26: Deeper raycast range & wider vertical margin for elevated sprouts
+-- Fix22: find a walkable point (ground level, near root's Y) inside the
+-- sprout's field. Loops the raycast to skip flower tops and hit real ground.
 local function findGroundNearSprout(sprout, root, params)
     params = params or makeRayParams(sprout)
     local function lowestGround(x, z)
-        local y = root.Position.Y + 40
-        for _ = 1, 8 do
+        local y = root.Position.Y + 30
+        for _ = 1, 6 do
             local r = workspace:Raycast(
                 Vector3.new(x, y, z),
-                Vector3.new(0, -(y + 160), 0),
+                Vector3.new(0, -(y + 100), 0),
                 params
             )
             if not r then return nil end
-            if math.abs(r.Position.Y - root.Position.Y) <= 18 then
+            if math.abs(r.Position.Y - root.Position.Y) <= 10 then
                 return r.Position
             end
             y = r.Position.Y - 1
         end
         return nil
     end
-
     local candidates = getApproachPositions(sprout.Position, root.Position)
     for _, cand in ipairs(candidates) do
         local g = lowestGround(cand.X, cand.Z)
@@ -826,17 +766,23 @@ local function findGroundNearSprout(sprout, root, params)
     return nil
 end
 
+-- Fix22: is a direct MoveTo to the sprout safe? (no wall, close enough)
 local function canDirectApproach(sproutPos, rootPos, params)
     local dy = sproutPos.Y - rootPos.Y
     if math.abs(dy) > DIRECT_APPROACH_HEIGHT then return false end
     local flat = Vector3.new(sproutPos.X - rootPos.X, 0, sproutPos.Z - rootPos.Z)
     if flat.Magnitude > DIRECT_APPROACH_RANGE then return false end
     if flat.Magnitude < 1 then return true end
-    local hit = workspace:Raycast(rootPos + Vector3.new(0, 1.5, 0), flat.Unit * flat.Magnitude, params)
+    local hit = workspace:Raycast(
+        rootPos + Vector3.new(0, 1.5, 0),
+        flat.Unit * flat.Magnitude,
+        params
+    )
     if hit and math.abs(hit.Normal.Y) < 0.4 then return false end
     return true
 end
 
+-- Fix22: drive the humanoid directly at the sprout (last-mile navigation)
 local function directApproach(sprout, params, gen)
     local hum, root = getHumanoid(), getRoot()
     if not hum or not root then return false end
@@ -847,11 +793,14 @@ local function directApproach(sprout, params, gen)
         if gen ~= movementGeneration or not isCurrentRun() then return false end
         if not targetIsValid(sprout) or not root.Parent or hum.Health <= 0 then return false end
         local pos = root.Position
-        if flatDistance(pos, sprout.Position) <= DIRECT_ARRIVE_RADIUS and math.abs(pos.Y - sprout.Position.Y) <= DIRECT_ARRIVE_VERTICAL then
+        if flatDistance(pos, sprout.Position) <= DIRECT_ARRIVE_RADIUS
+            and math.abs(pos.Y - sprout.Position.Y) <= DIRECT_ARRIVE_VERTICAL then
             return true
         end
         hum:MoveTo(targetXZ)
-        if os.clock() - lastProgressAt > 0.4 and os.clock() - lastJumpAt > 0.6 and hum.FloorMaterial ~= Enum.Material.Air then
+        if os.clock() - lastProgressAt > 0.4
+            and os.clock() - lastJumpAt > 0.6
+            and hum.FloorMaterial ~= Enum.Material.Air then
             lastJumpAt = os.clock()
             hum.Jump = true
         end
@@ -868,70 +817,81 @@ local function computePath(s, g, settings)
     local p = createPath(settings)
     pcall(function() p.CalculationSecondsTimeout = COMPUTE_TIMEOUT end)
     local ok = pcall(function() p:ComputeAsync(s, g) end)
-    if not ok then return nil, 'ComputeError' end
+    if not ok then return nil, "ComputeError" end
     if p.Status ~= Enum.PathStatus.Success then
-        return nil, (tostring(p.Status):gsub('Enum%.PathStatus%.', ''))
+        return nil, (tostring(p.Status):gsub("Enum%.PathStatus%.", ""))
     end
     local w = p:GetWaypoints()
-    if #w < 2 then return nil, 'TooFewWaypoints' end
+    if #w < 2 then return nil, "TooFewWaypoints" end
     return p, nil
 end
-
 local MAX_PATH_ATTEMPTS, RELAXED_ATTEMPTS, CHUNK_DISTANCE, BEST_OF_PATHS = 6, 3, 30, 3
-
 local function pathLength(w)
     local l = 0
-    for i = 2, #w do l += (w[i].Position - w[i - 1].Position).Magnitude end
+    for i = 2, #w do l += (w[i].Position - w[i-1].Position).Magnitude end
     return l
 end
 
 local CARDINAL_DIRS = {
-    { name = 'N', v = Vector3.new(0, 0, -1) },
-    { name = 'S', v = Vector3.new(0, 0, 1) },
-    { name = 'E', v = Vector3.new(1, 0, 0) },
-    { name = 'W', v = Vector3.new(-1, 0, 0) },
+    {name = "N", v = Vector3.new(0, 0, -1)},
+    {name = "S", v = Vector3.new(0, 0, 1)},
+    {name = "E", v = Vector3.new(1, 0, 0)},
+    {name = "W", v = Vector3.new(-1, 0, 0)},
 }
-local CARDINAL_RADIUS = 6
-local CARDINAL_SUCCESS_LIMIT = 2
+local CARDINAL_RADIUS = 6          -- studs from the Sprout
+local CARDINAL_SUCCESS_LIMIT = 2   -- compare this many valid routes
 local CARD_PROBES = {}
 for i = 0, 7 do
     local a = i * math.pi / 4
     table.insert(CARD_PROBES, Vector3.new(math.cos(a), 0, math.sin(a)))
 end
 
+-- Lower is better. Estimates how much trouble this side will give you.
 local function scoreApproachPoint(ground, sproutPos, params)
     local score = 0
+
+    -- 1) Is the last stretch from this point to the Sprout blocked?
     local toSprout = Vector3.new(sproutPos.X - ground.X, 0, sproutPos.Z - ground.Z)
     local len = toSprout.Magnitude
     if len > 0.5 then
         local dir = toSprout / len
-        for _, h in ipairs({ -1.5, 0.5, 2.0 }) do
-            if workspace:Raycast(ground + Vector3.new(0, h, 0), dir * len, params) then score += 8 end
+        for _, h in ipairs({-1.5, 0.5, 2.0}) do
+            if workspace:Raycast(ground + Vector3.new(0, h, 0), dir * len, params) then
+                score += 8
+            end
         end
     end
+
+    -- 2) Is the point crowded by steep surfaces (walls, trunks)?
     for _, d in ipairs(CARD_PROBES) do
         local hit = workspace:Raycast(ground, d * 3, params)
-        if hit and math.abs(hit.Normal.Y) < 0.5 then score += 2 end
+        if hit and math.abs(hit.Normal.Y) < 0.5 then
+            score += 2
+        end
     end
     return score
 end
 
--- Chained Hop Parameters (Fix26: Enhanced granular hop steps)
-local CHAIN_HOP_DISTANCES = { 60, 40, 25, 15 }
-local CHAIN_MAX_HOPS = 18
-local CHAIN_FIRST_DISTANCE = 50
+-- Fix25: chained hops ---------------------------------------------------
+-- Long direct paths often fail. Instead, route in hops (45 studs, then 30,
+-- then 18 if a hop fails), starting each hop where the previous one ended, and
+-- join them into ONE long route. A complete chain reaches `goalPoint`; if the
+-- time budget runs out first, the long partial route is still returned.
+local CHAIN_HOP_DISTANCES = {45, 30, 18}
+local CHAIN_MAX_HOPS = 14
+local CHAIN_FIRST_DISTANCE = 60  -- trips longer than this go to chaining as soon as the direct path fails
 
 local function buildChainedRoute(root, target, goalPoint, char, params, overBudget)
     local hum = getHumanoid()
     local rh = hum and (hum.HipHeight + root.Size.Y / 2) or 3
-    local agents = { STRICT_AGENT, RELAXED_AGENT, TINY_AGENT }
+    local agents = {STRICT_AGENT, RELAXED_AGENT, TINY_AGENT}
     local merged = {}
     local current = root.Position
 
     local function append(waypoints)
         for i, wp in ipairs(waypoints) do
             if #merged == 0 or i > 1 then
-                table.insert(merged, { Position = wp.Position, Action = wp.Action })
+                table.insert(merged, {Position = wp.Position, Action = wp.Action})
             end
         end
     end
@@ -940,21 +900,25 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
         if overBudget() or not targetIsValid(target) then break end
         local remaining = Vector3.new(goalPoint.X - current.X, 0, goalPoint.Z - current.Z)
         local dist = remaining.Magnitude
+
+        -- last hop: the goal itself is within one hop
         if dist <= CHAIN_HOP_DISTANCES[1] + 5 then
             for _, agent in ipairs(agents) do
                 if overBudget() then break end
                 local p = computePath(current, goalPoint, agent)
                 if p then
                     append(p:GetWaypoints())
-                    return { waypoints = merged, complete = true }
+                    return {waypoints = merged, complete = true}
                 end
             end
             break
         end
+
         local step = nil
         for _, hopDist in ipairs(CHAIN_HOP_DISTANCES) do
             if hopDist < dist then
-                local sub = projectToGround(current + remaining.Unit * hopDist, target, char, current.Y, params)
+                local sub = projectToGround(
+                    current + remaining.Unit * hopDist, target, char, current.Y, params)
                 if sub then
                     for _, agent in ipairs(agents) do
                         if overBudget() then break end
@@ -966,48 +930,46 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
             if step then break end
         end
         if not step then break end
+
         local w = step:GetWaypoints()
         append(w)
         current = w[#w].Position + Vector3.new(0, rh, 0)
     end
-    if #merged >= 2 then return { waypoints = merged, complete = false } end
+
+    if #merged >= 2 then
+        return {waypoints = merged, complete = false}
+    end
     return nil
 end
 
 local function findApproachPath(root, target, failedGoals, primaryAgent)
     local char = getCharacter()
-    if not char then return nil, nil, 'Character unavailable' end
+    if not char then return nil, nil, "Character unavailable" end
     local hum = getHumanoid()
     local waited = 0
     while hum and hum.FloorMaterial == Enum.Material.Air and waited < 2 do
         task.wait(0.05); waited += 0.05
     end
-    if not root.Parent then return nil, nil, 'Character unavailable' end
+    if not root.Parent then return nil, nil, "Character unavailable" end
 
     local primary = primaryAgent or STRICT_AGENT
     local startedAt = os.clock()
-
-    local function overBudget()
-        return os.clock() - startedAt > PATH_BUDGET_SECONDS
-    end
-
+    local function overBudget() return os.clock() - startedAt > PATH_BUDGET_SECONDS end
     local params = makeRayParams(target)
-    local refYs = { math.min(target.Position.Y, root.Position.Y), target.Position.Y }
+    local refYs = {math.min(target.Position.Y, root.Position.Y), target.Position.Y}
     local candidates = getApproachPositions(target.Position, root.Position)
+
     local tally, grounded = {}, {}
-
     local function record(l) tally[l] = (tally[l] or 0) + 1 end
-
     local function failure(reason)
         if DEBUG_PATHING then
             local parts = {}
-            for l, c in pairs(tally) do table.insert(parts, l .. ' x' .. c) end
+            for l, c in pairs(tally) do table.insert(parts, l .. " x" .. c) end
             warn(string.format(
-                '[Sprout Path ' .. SCRIPT_VERSION .. '] FAILED (%s) | root=%s target=%s dist=%.0f streaming=%s grounded=%d | %s',
+                "[Sprout Path " .. SCRIPT_VERSION .. "] FAILED (%s) | root=%s target=%s dist=%.0f streaming=%s grounded=%d | %s",
                 tostring(reason), tostring(root.Position), tostring(target.Position),
-                (target.Position - root.Position).Magnitude, tostring(workspace.StreamingEnabled),
-                #grounded, table.concat(parts, ', ')
-            ))
+                (target.Position - root.Position).Magnitude,
+                tostring(workspace.StreamingEnabled), #grounded, table.concat(parts, ", ")))
         end
         return nil, nil, reason, nil, grounded
     end
@@ -1031,6 +993,8 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
     end
 
     grounded = buildGrounded(true)
+    -- If failed goals have excluded EVERY approach point, forget them and retry
+    -- (otherwise every later attempt would return "NoGround" forever).
     if #grounded == 0 and failedGoals and #failedGoals > 0 then
         table.clear(failedGoals)
         grounded = buildGrounded(false)
@@ -1043,11 +1007,12 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
     local longTrip = tripDistance > CHAIN_FIRST_DISTANCE
     local chainGoal = nil
 
-    -- Pass 0: Cardinal directions (N, S, E, W)
+    -- Pass 0: four directions around the Sprout (N, S, E, W), best side first
     do
         local sides = {}
         for _, d in ipairs(CARDINAL_DIRS) do
-            local g = projectToGround(target.Position + d.v * CARDINAL_RADIUS, target, char, refYs, params)
+            local g = projectToGround(
+                target.Position + d.v * CARDINAL_RADIUS, target, char, refYs, params)
             if g then
                 local skip = false
                 for _, bad in ipairs(failedGoals or {}) do
@@ -1056,7 +1021,8 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
                 if not skip then
                     table.insert(sides, {
                         pos = g, name = d.name,
-                        score = scoreApproachPoint(g, target.Position, params) + flatDistance(g, root.Position) * 0.05,
+                        score = scoreApproachPoint(g, target.Position, params)
+                            + flatDistance(g, root.Position) * 0.05,
                     })
                 end
             end
@@ -1068,7 +1034,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
         local successes = 0
         for _, side in ipairs(sides) do
             if successes >= CARDINAL_SUCCESS_LIMIT or overBudget() then break end
-            if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+            if not targetIsValid(target) then return nil, nil, "Target disappeared" end
             local p, err = computePath(root.Position, side.pos, primary)
             if p then
                 successes += 1
@@ -1081,142 +1047,161 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
                     cbest, cwps, ccost, cgoal, cname = p, w, cost, side.pos, side.name
                 end
             else
-                record('side' .. side.name .. ':' .. tostring(err))
-                if longTrip then break end
+                record("side" .. side.name .. ":" .. tostring(err))
+                if longTrip then break end -- long direct paths fail; go chain hops instead
             end
         end
         if cbest then
-            if DEBUG_PATHING then print('[Sprout Path ' .. SCRIPT_VERSION .. '] approach side ' .. cname) end
-            return cbest, cwps, nil, cgoal, nil, 'cardinal'
+            if DEBUG_PATHING then
+                print("[Sprout Path " .. SCRIPT_VERSION .. "] approach side " .. cname)
+            end
+            return cbest, cwps, nil, cgoal, nil, "cardinal"
         end
     end
 
-    -- Pass 0b: Long trip hop chaining
+    -- Pass 0b (Fix25): long trip and the direct route failed -> chain hops
     if longTrip and not overBudget() then
         local goalPoint = chainGoal or grounded[1]
         if goalPoint then
             local chain = buildChainedRoute(root, target, goalPoint, char, params, overBudget)
             if chain then
                 if DEBUG_PATHING then
-                    print(string.format('[Sprout Path ' .. SCRIPT_VERSION .. '] chained route: %d waypoints, %s',
-                        #chain.waypoints, chain.complete and 'complete' or 'partial'))
+                    print(string.format("[Sprout Path " .. SCRIPT_VERSION .. "] chained route: %d waypoints, %s",
+                        #chain.waypoints, chain.complete and "complete" or "partial"))
                 end
-                return { chained = true }, chain.waypoints, nil, chain.complete and goalPoint or nil, nil, chain.complete and 'chained' or 'chained-partial'
+                return {chained = true}, chain.waypoints, nil,
+                    chain.complete and goalPoint or nil, nil,
+                    chain.complete and "chained" or "chained-partial"
             end
-            record('chain:failed')
+            record("chain:failed")
         end
     end
 
-    -- Pass 1: Strict agent over ring candidates
+    -- Pass 1: strict agent over the 8-direction ring candidates
     local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
     for i = 1, #grounded do
         if succ >= BEST_OF_PATHS or overBudget() then break end
-        if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+        if not targetIsValid(target) then return nil, nil, "Target disappeared" end
         local p, err = computePath(root.Position, grounded[i], primary)
         if p then
             local w = p:GetWaypoints(); local c = pathLength(w); succ += 1
             if c < bcost then best, bwp, bcost, bgoal = p, w, c, grounded[i] end
         else
-            record('strict:' .. tostring(err))
+            record("strict:" .. tostring(err))
         end
     end
     if best then return best, bwp, nil, bgoal end
-    if overBudget() then return failure('Timeout') end
+    if overBudget() then return failure("Timeout") end
 
-    local passes = { { 'strict', STRICT_AGENT }, { 'thin', RELAXED_AGENT }, { 'tiny', TINY_AGENT } }
+    local passes = {
+        {"strict", STRICT_AGENT},
+        {"thin", RELAXED_AGENT},
+        {"tiny", TINY_AGENT},
+    }
 
-    -- Pass 1b: Field route for elevated sprouts
+    -- Pass 1b: field route for elevated Sprouts (moved up from the end)
     if not overBudget() and isSproutElevated(target, params) then
         local groundNear = findGroundNearSprout(target, root, params)
         if groundNear then
             for _, pass in ipairs(passes) do
                 if overBudget() then break end
-                if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+                if not targetIsValid(target) then return nil, nil, "Target disappeared" end
                 local p, err = computePath(root.Position, groundNear, pass[2])
                 if p then
-                    if DEBUG_PATHING then print('[Sprout Path ' .. SCRIPT_VERSION .. '] field route via ' .. pass[1]) end
-                    return p, p:GetWaypoints(), nil, groundNear, nil, 'field'
+                    if DEBUG_PATHING then
+                        print("[Sprout Path " .. SCRIPT_VERSION .. "] field route via " .. pass[1])
+                    end
+                    return p, p:GetWaypoints(), nil, groundNear, nil, "field"
                 end
-                record('field-' .. pass[1] .. ':' .. tostring(err))
+                record("field-" .. pass[1] .. ":" .. tostring(err))
             end
         else
-            record('field:NoGroundNearSprout')
+            record("field:NoGroundNearSprout")
         end
     end
 
-    -- Pass 2 & 2b: Thin and Tiny Agents
+    -- Pass 2: thin agent
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
-        if overBudget() then return failure('Timeout') end
-        if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+        if overBudget() then return failure("Timeout") end
+        if not targetIsValid(target) then return nil, nil, "Target disappeared" end
         local p, err = computePath(root.Position, grounded[i], RELAXED_AGENT)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
-        record('thin:' .. tostring(err))
+        record("thin:" .. tostring(err))
     end
 
+    -- Pass 2b: tiny agent
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
-        if overBudget() then return failure('Timeout') end
-        if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+        if overBudget() then return failure("Timeout") end
+        if not targetIsValid(target) then return nil, nil, "Target disappeared" end
         local p, err = computePath(root.Position, grounded[i], TINY_AGENT)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
-        record('tiny:' .. tostring(err))
+        record("tiny:" .. tostring(err))
     end
 
-    -- Pass 3: Multi-distance chunking
+    -- Pass 3: multi-distance chunking
     local off = target.Position - root.Position
     local flat = Vector3.new(off.X, 0, off.Z)
-    for _, chunkDist in ipairs({ 20, 35, 50 }) do
+    for _, chunkDist in ipairs({20, 35, 50}) do
         if flat.Magnitude <= chunkDist then break end
-        if overBudget() then return failure('Timeout') end
+        if overBudget() then return failure("Timeout") end
         local sp = root.Position + flat.Unit * chunkDist
         local sg = projectToGround(sp, target, char, refYs, params)
         if sg then
             for _, pass in ipairs(passes) do
-                if overBudget() then return failure('Timeout') end
+                if overBudget() then return failure("Timeout") end
                 local p, err = computePath(root.Position, sg, pass[2])
                 if p then return p, p:GetWaypoints(), nil, nil end
-                record(string.format('chunk%d-%s:%s', chunkDist, pass[1], tostring(err)))
+                record(string.format("chunk%d-%s:%s", chunkDist, pass[1], tostring(err)))
             end
         else
-            record('chunk' .. chunkDist .. ':NoGround')
+            record("chunk" .. chunkDist .. ":NoGround")
         end
     end
 
-    -- Pass 4: Alternate start heights
+    -- Pass 4: alternate start heights
     local feet = Vector3.new(0, 2.5, 0)
-    local starts = { { 'root', root.Position }, { 'feet', root.Position - feet }, { 'lifted', root.Position + Vector3.new(0, 3, 0) } }
+    local starts = {
+        {"root", root.Position},
+        {"feet", root.Position - feet},
+        {"lifted", root.Position + Vector3.new(0, 3, 0)},
+    }
     local goals = {}
-    for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do table.insert(goals, { 'g' .. i, grounded[i] }) end
+    for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
+        table.insert(goals, {"g" .. i, grounded[i]})
+    end
     for _, s in ipairs(starts) do
         for _, g in ipairs(goals) do
-            if overBudget() then return failure('Timeout') end
-            if not targetIsValid(target) then return nil, nil, 'Target disappeared' end
+            if overBudget() then return failure("Timeout") end
+            if not targetIsValid(target) then return nil, nil, "Target disappeared" end
             local p, err = computePath(s[2], g[2], TINY_AGENT)
             if p then
-                if DEBUG_PATHING then print('[Sprout Path] recovered via start=' .. s[1] .. ' goal=' .. g[1]) end
+                if DEBUG_PATHING then
+                    print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1])
+                end
                 return p, p:GetWaypoints(), nil, g[2]
             end
-            record('alt-' .. s[1] .. '/' .. g[1] .. ':' .. tostring(err))
+            record("alt-" .. s[1] .. "/" .. g[1] .. ":" .. tostring(err))
         end
     end
 
     -- Pass 5: 12-stud probe hop
-    local pr = 'skipped'
+    local pr = "skipped"
     if flat.Magnitude > TARGET_REACHED_DISTANCE and not overBudget() then
         local pg = projectToGround(root.Position + flat.Unit * 12, target, char, refYs, params)
         if pg then
             local p, err = computePath(root.Position, pg, TINY_AGENT)
             if p then
-                if DEBUG_PATHING then print('[Sprout Path] using 12-stud hop route') end
+                if DEBUG_PATHING then print("[Sprout Path] using 12-stud hop route") end
                 return p, p:GetWaypoints(), nil, nil
             end
             pr = tostring(err)
         else
-            pr = 'NoGround'
+            pr = "NoGround"
         end
     end
-    record('probe12:' .. pr)
-    if #grounded == 0 then record('NoGround(all)') end
-    return failure((#grounded == 0) and 'NoGround' or 'NoPath')
+    record("probe12:" .. pr)
+    if #grounded == 0 then record("NoGround(all)") end
+    return failure((#grounded == 0) and "NoGround" or "NoPath")
 end
 
 --==================================================
@@ -1229,37 +1214,35 @@ for i = 0, 7 do
     local a = i * math.pi / 4
     table.insert(NUDGE_DIRECTIONS, Vector3.new(math.cos(a), 0, math.sin(a)))
 end
-
 local function segmentClear(a, b, params, gt)
     gt = gt or 2.5
-    local f = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+    local f = Vector3.new(b.X-a.X, 0, b.Z-a.Z)
     local len = f.Magnitude
     if len < 0.5 then return true end
     local dir = f / len
     local side = Vector3.new(-dir.Z, 0, dir.X)
     local delta = b - a
     local hw = AGENT_RADIUS + 0.25
-    for _, lat in ipairs({ -hw, 0, hw }) do
-        for _, ht in ipairs({ 1.2, 2.6, math.max(1.2, AGENT_HEIGHT - 0.5) }) do
-            if workspace:Raycast(a + side * lat + Vector3.new(0, ht, 0), delta, params) then return false end
+    for _, lat in ipairs({-hw, 0, hw}) do
+        for _, ht in ipairs({1.2, 2.6, math.max(1.2, AGENT_HEIGHT - 0.5)}) do
+            if workspace:Raycast(a + side*lat + Vector3.new(0, ht, 0), delta, params) then return false end
         end
     end
     local steps = math.max(1, math.floor(len / 4))
     for s = 1, steps do
-        local p = a:Lerp(b, s / steps)
+        local p = a:Lerp(b, s/steps)
         local g = workspace:Raycast(p + Vector3.new(0, 3, 0), Vector3.new(0, -9, 0), params)
         if not g or math.abs(g.Position.Y - p.Y) > gt then return false end
     end
     return true
 end
-
 local function smoothWaypoints(w, params)
     local cnt, route = #w, {}
     local actions = {}
     for i = 1, cnt do
         local a = w[i].Action
         if a == Enum.PathWaypointAction.Jump and i > 1 then
-            local pv, cv = w[i - 1].Position, w[i].Position
+            local pv, cv = w[i-1].Position, w[i].Position
             if cv.Y - pv.Y <= DEJUMP_MAX_RISE and segmentClear(pv, cv, params, 0.8) then
                 a = Enum.PathWaypointAction.Walk
             end
@@ -1267,7 +1250,7 @@ local function smoothWaypoints(w, params)
         actions[i] = a
     end
     local function add(i)
-        table.insert(route, { Position = w[i].Position, Action = actions[i], Index = i })
+        table.insert(route, {Position=w[i].Position, Action=actions[i], Index=i})
     end
     add(1)
     local i = 1
@@ -1286,7 +1269,6 @@ local function smoothWaypoints(w, params)
     end
     return route
 end
-
 local function nudgeRoute(route, params)
     for i = 2, #route - 1 do
         local wp = route[i]
@@ -1314,8 +1296,9 @@ local function nudgeRoute(route, params)
 end
 
 --==================================================
--- ROUTE FOLLOWER & STUCK LOGGING
+-- ROUTE FOLLOWER
 --==================================================
+-- Fix24: write one log line describing what is in front of a stuck character.
 local function logStuck(hum, root, wp, params, index, total)
     pcall(function()
         local pos = root.Position
@@ -1326,27 +1309,37 @@ local function logStuck(hum, root, wp, params, index, total)
             local hit = workspace:Raycast(pos + Vector3.new(0, height, 0), dir * 4, params)
             if hit then
                 local inst = hit.Instance
-                local sizeText = '?'
-                pcall(function() sizeText = string.format('%.1fx%.1fx%.1f', inst.Size.X, inst.Size.Y, inst.Size.Z) end)
-                table.insert(parts, string.format('%s=%s/%s cc=%s size=%s d=%.1f', label, inst.Parent and inst.Parent.Name or '?', inst.Name, tostring(inst.CanCollide), sizeText, hit.Distance))
+                local sizeText = "?"
+                pcall(function()
+                    sizeText = string.format("%.1fx%.1fx%.1f", inst.Size.X, inst.Size.Y, inst.Size.Z)
+                end)
+                table.insert(parts, string.format("%s=%s/%s cc=%s size=%s d=%.1f", label,
+                    inst.Parent and inst.Parent.Name or "?", inst.Name,
+                    tostring(inst.CanCollide), sizeText, hit.Distance))
             else
-                table.insert(parts, label .. '=clear')
+                table.insert(parts, label .. "=clear")
             end
         end
-        probe('foot', -2.2); probe('knee', -1); probe('chest', 1); probe('head', 2.5)
+        probe("foot", -2.2); probe("knee", -1); probe("chest", 1); probe("head", 2.5)
         local down = workspace:Raycast(pos + dir * 3, Vector3.new(0, -8, 0), params)
-        table.insert(parts, 'ground-ahead=' .. (down and string.format('dY=%.1f', down.Position.Y - (pos.Y - 3)) or 'NONE(gap?)'))
-        local state = (tostring(hum:GetState()):gsub('Enum%.HumanoidStateType%.', ''))
-        warn(string.format('[Stuck %s] pos=(%.0f,%.0f,%.0f) wp %d/%d dist=%.1f state=%s | %s',
-            SCRIPT_VERSION, pos.X, pos.Y, pos.Z, index, total, flat.Magnitude, state, table.concat(parts, ', ')))
-        if SHOW_PATH_VISUAL then drawDot(pos + Vector3.new(0, 2, 0), Color3.fromRGB(255, 0, 0), 2.2) end
+        table.insert(parts, "ground-ahead=" .. (down
+            and string.format("dY=%.1f", down.Position.Y - (pos.Y - 3)) or "NONE(gap?)"))
+        local state = (tostring(hum:GetState()):gsub("Enum%.HumanoidStateType%.", ""))
+        warn(string.format("[Stuck %s] pos=(%.0f,%.0f,%.0f) wp %d/%d dist=%.1f state=%s | %s",
+            SCRIPT_VERSION, pos.X, pos.Y, pos.Z, index, total, flat.Magnitude,
+            state, table.concat(parts, ", ")))
+        if SHOW_PATH_VISUAL then
+            drawDot(pos + Vector3.new(0, 2, 0), Color3.fromRGB(255, 0, 0), 2.2)
+        end
     end)
 end
 
--- Enhanced Obstacle Steering (Fix26: Expanded STEER_LEN to 10 studs)
-local STEER_LEN, STEER_SIDE_LEN, STEER_SIDE_ANGLE = 10, 5, 25
-local STEER_ANGLES = { 0, 30, 60, 90, 120, 150 }
-
+-- Fix24: obstacle-avoiding walk toward a point. Probes ahead with raycasts,
+-- commits to a detour side (so it doesn't flip back into the obstacle), hops
+-- low obstacles, and smooths its heading. Used to squeeze past whatever
+-- blocked the route before planning again.
+local STEER_LEN, STEER_SIDE_LEN, STEER_SIDE_ANGLE = 8, 5, 25
+local STEER_ANGLES = {0, 30, 60, 90, 120, 150}
 local function steerToward(hum, root, goalPos, gen, target, duration)
     local params = makeRayParams(target)
     local function rotate(v, deg)
@@ -1359,12 +1352,14 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
     local function laneClear(dir)
         local lo, hi = lane(dir)
         if lo or hi then return false end
-        return not hit(rotate(dir, STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN) and not hit(rotate(dir, -STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
+        return not hit(rotate(dir, STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
+            and not hit(rotate(dir, -STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
     end
 
     local started = os.clock()
     local commitDir, commitUntil, side, sideUntil, heading = nil, 0, nil, 0, nil
     local lastPos, lastProg = root.Position, started
+
     while os.clock() - started < duration do
         if gen ~= movementGeneration or not isCurrentRun() then return false end
         if not root.Parent or hum.Health <= 0 or not targetIsValid(target) then return false end
@@ -1374,6 +1369,7 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
         local toDir = to.Unit
         heading = heading or toDir
         if side and now > sideUntil then side = nil end
+
         local desired
         if commitDir and now < commitUntil then
             desired = commitDir
@@ -1381,12 +1377,14 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
             commitDir = nil
             local jumpNow = false
             for _, deg in ipairs(STEER_ANGLES) do
-                local sides = (deg == 0) and { 1 } or (side and { side, -side } or { 1, -1 })
+                local sides = (deg == 0) and {1} or (side and {side, -side} or {1, -1})
                 for _, sd in ipairs(sides) do
                     local dir = rotate(toDir, deg * sd)
                     if laneClear(dir) then
                         desired = dir
-                        if deg ~= 0 then commitDir, commitUntil, side, sideUntil = dir, now + 0.9, sd, now + 2 end
+                        if deg ~= 0 then
+                            commitDir, commitUntil, side, sideUntil = dir, now + 0.9, sd, now + 2
+                        end
                         break
                     end
                     if deg == 0 then
@@ -1403,9 +1401,11 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
             end
             if jumpNow and hum.FloorMaterial ~= Enum.Material.Air then hum.Jump = true end
         end
+
         heading = heading * 0.65 + desired * 0.35
         heading = heading.Magnitude > 0.1 and heading.Unit or desired
         hum:MoveTo(root.Position + heading * 12)
+
         if (root.Position - lastPos).Magnitude >= 1 then
             lastPos, lastProg = root.Position, now
         elseif now - lastProg >= 0.8 then
@@ -1426,45 +1426,41 @@ local function followRoute(hum, root, route, gen, target, state)
     local lp, lprog = root.Position, os.clock()
     local tier, side = 0, 1
     local lhc, lj = 0, 0
-    if #route < 2 then return true, 'End' end
-
+    if #route < 2 then return true, "End" end
     local function aim(i) index = i; state.index = i end
     aim(2)
-
     while index <= #route do
-        if gen ~= movementGeneration or not isCurrentRun() then return false, 'Cancelled' end
-        if not root.Parent or hum.Health <= 0 then return false, 'Character unavailable' end
-        if not targetIsValid(target) then return false, 'Target lost' end
-
+        if gen ~= movementGeneration then return false, "Cancelled" end
+        if not isCurrentRun() then return false, "Cancelled" end
+        if not root.Parent or hum.Health <= 0 then return false, "Character unavailable" end
+        if not targetIsValid(target) then return false, "Target lost" end
         local now = os.clock()
         local pos = root.Position
         local wp = route[index]
         local speed = math.max(hum.WalkSpeed, 8)
         local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
-        if index == #route then reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE * 0.4)) end
-
+        if index == #route then reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE*0.4)) end
         local wf = flatDistance(pos, wp.Position)
         local ht = index == #route and 5 or 8
         local reached = wf <= reach and math.abs(pos.Y - wp.Position.Y) <= ht
-
         if not reached then
-            local pv = route[index - 1].Position
+            local pv = route[index-1].Position
             local seg = Vector3.new(wp.Position.X - pv.X, 0, wp.Position.Z - pv.Z)
             local sl = seg.Magnitude
             if sl > 1 then
-                local along = Vector3.new(pos.X - pv.X, 0, pos.Z - pv.Z):Dot(seg / sl)
+                local along = Vector3.new(pos.X - pv.X, 0, pos.Z - pv.Z):Dot(seg/sl)
                 reached = along >= sl and wf <= reach + 1.5 and math.abs(pos.Y - wp.Position.Y) <= ht
             end
         end
-
         if reached then
             lp, lprog, tier = pos, now, 0
-            if index == #route then return true, 'End' end
+            if index == #route then return true, "End" end
             aim(index + 1)
         else
             hum:MoveTo(wp.Position)
             if wp.Action == Enum.PathWaypointAction.Jump then
-                if hum.FloorMaterial ~= Enum.Material.Air and wf <= JUMP_TRIGGER_DISTANCE and now - lj >= JUMP_RETRY_INTERVAL then
+                if hum.FloorMaterial ~= Enum.Material.Air and wf <= JUMP_TRIGGER_DISTANCE
+                    and now - lj >= JUMP_RETRY_INTERVAL then
                     lj = now; hum.Jump = true
                 end
             end
@@ -1484,7 +1480,7 @@ local function followRoute(hum, root, route, gen, target, state)
                 local st = now - lprog
                 if st >= 2.2 then
                     logStuck(hum, root, wp, params, index, #route)
-                    return false, 'Stuck at waypoint'
+                    return false, "Stuck at waypoint"
                 elseif st >= 1.2 and tier < 2 then
                     tier = 2
                     local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
@@ -1503,7 +1499,7 @@ local function followRoute(hum, root, route, gen, target, state)
         end
         task.wait()
     end
-    return true, 'End'
+    return true, "End"
 end
 
 --==================================================
@@ -1511,35 +1507,40 @@ end
 --==================================================
 local function runDiagnosis()
     task.spawn(function()
-        sflog('INFO', '=== DIAGNOSE ' .. SCRIPT_VERSION .. ' ===')
-        sflog('INFO', string.format('players=%d streaming=%s runId=%d currentEnv=%d active=%s',
-            #Players:GetPlayers(), tostring(workspace.StreamingEnabled), RUN_ID, runEnv.__SproutFinderRun, tostring(isCurrentRun())))
-        sflog('INFO', getCameraDiagnostic())
+        sflog("INFO", "=== DIAGNOSE " .. SCRIPT_VERSION .. " ===")
+        sflog("INFO", string.format("players=%d streaming=%s runId=%d currentEnv=%d active=%s",
+            #Players:GetPlayers(), tostring(workspace.StreamingEnabled), RUN_ID,
+            runEnv.__SproutFinderRun, tostring(isCurrentRun())))
+        sflog("INFO", getCameraDiagnostic())
         local root, hum = getRoot(), getHumanoid()
-        if not root or not hum then sflog('WARN', 'No character available'); return end
+        if not root or not hum then sflog("WARN", "No character available"); return end
         local tgt = currentTarget
         if not tgt or not targetIsValid(tgt) then
             local el = getEligibleSprouts()
             if #el > 0 then tgt = el[1].instance end
         end
-        if not tgt then sflog('WARN', 'No target for diagnosis'); return end
-        sflog('INFO', string.format('target=%s @ (%.0f,%.0f,%.0f) dist=%.1f', getSproutType(tgt), tgt.Position.X, tgt.Position.Y, tgt.Position.Z, flatDistance(root.Position, tgt.Position)))
-        sflog('INFO', string.format('status=%s floor=%s', movementStatus, tostring(hum.FloorMaterial)))
+        if not tgt then sflog("WARN", "No target for diagnosis"); return end
+        sflog("INFO", string.format("target=%s @ (%.0f,%.0f,%.0f) dist=%.1f",
+            getSproutType(tgt), tgt.Position.X, tgt.Position.Y, tgt.Position.Z,
+            flatDistance(root.Position, tgt.Position)))
+        sflog("INFO", string.format("status=%s floor=%s",
+            movementStatus, tostring(hum.FloorMaterial)))
         local diagZone = getFieldZoneForSprout(tgt)
-        sflog('INFO', string.format('field=%s elevated=%s', diagZone and diagZone.name or 'unknown', tostring(isSproutElevated(tgt, makeRayParams(tgt)))))
-
+        sflog("INFO", string.format("field=%s elevated=%s",
+            diagZone and diagZone.name or "unknown",
+            tostring(isSproutElevated(tgt, makeRayParams(tgt)))))
         local params = makeRayParams(tgt)
         local refY = tgt.Position.Y
-        local refYs = { math.min(tgt.Position.Y, root.Position.Y), tgt.Position.Y }
-        for _, r in ipairs({ 2, 4, 8 }) do
+        local refYs = {math.min(tgt.Position.Y, root.Position.Y), tgt.Position.Y}
+        for _, r in ipairs({2, 4, 8}) do
             local hit, total = 0, 0
             local mny, mxy = math.huge, -math.huge
             for i = 0, 7 do
-                local a = (math.pi * 2 * i) / 8
+                local a = (math.pi*2*i)/8
                 local d = Vector3.new(math.cos(a), 0, math.sin(a))
-                for _, rad in ipairs({ r * 0.5, r }) do
+                for _, rad in ipairs({r*0.5, r}) do
                     total += 1
-                    local o = tgt.Position + d * rad + Vector3.new(0, 20, 0)
+                    local o = tgt.Position + d*rad + Vector3.new(0, 20, 0)
                     local res = workspace:Raycast(o, Vector3.new(0, -60, 0), params)
                     if res then
                         hit += 1
@@ -1549,26 +1550,26 @@ local function runDiagnosis()
                 end
             end
             if hit > 0 then
-                sflog('INFO', string.format('probe %dm: %d/%d hit dY[%.1f..%.1f]', r, hit, total, mny, mxy))
+                sflog("INFO", string.format("probe %dm: %d/%d hit dY[%.1f..%.1f]",
+                    r, hit, total, mny, mxy))
             else
-                sflog('WARN', string.format('probe %dm: 0/%d hit', r, total))
+                sflog("WARN", string.format("probe %dm: 0/%d hit", r, total))
             end
         end
-
         local function tryPath(label, goal, agent)
             local p = createPath(agent)
             pcall(function() p.CalculationSecondsTimeout = COMPUTE_TIMEOUT end)
             local ok = pcall(function() p:ComputeAsync(root.Position, goal) end)
-            local status = ok and tostring(p.Status):gsub('Enum%.PathStatus%.', '') or 'Err'
+            local status = ok and tostring(p.Status):gsub("Enum%.PathStatus%.", "") or "Err"
             local wp = (ok and p.Status == Enum.PathStatus.Success) and #p:GetWaypoints() or 0
             local success = ok and p.Status == Enum.PathStatus.Success
-            sflog(success and 'INFO' or 'WARN', string.format('%s: %s wp=%d', label, status, wp))
+            sflog(success and "INFO" or "WARN",
+                string.format("%s: %s wp=%d", label, status, wp))
             return success
         end
-
-        tryPath('center strict', tgt.Position, STRICT_AGENT)
-        tryPath('center thin ', tgt.Position, RELAXED_AGENT)
-        tryPath('center tiny ', tgt.Position, TINY_AGENT)
+        tryPath("center strict", tgt.Position, STRICT_AGENT)
+        tryPath("center thin  ", tgt.Position, RELAXED_AGENT)
+        tryPath("center tiny  ", tgt.Position, TINY_AGENT)
         local cands = getApproachPositions(tgt.Position, root.Position)
         local tried = 0
         for i, cand in ipairs(cands) do
@@ -1576,12 +1577,12 @@ local function runDiagnosis()
             local g = projectToGround(cand, tgt, getCharacter(), refYs, params)
             if g then
                 tried += 1
-                tryPath(string.format('cand%d strict', i), g, STRICT_AGENT)
-                tryPath(string.format('cand%d thin ', i), g, RELAXED_AGENT)
-                tryPath(string.format('cand%d tiny ', i), g, TINY_AGENT)
+                tryPath(string.format("cand%d strict", i), g, STRICT_AGENT)
+                tryPath(string.format("cand%d thin  ", i), g, RELAXED_AGENT)
+                tryPath(string.format("cand%d tiny  ", i), g, TINY_AGENT)
             end
         end
-        sflog('INFO', '=== END DIAGNOSE ===')
+        sflog("INFO", "=== END DIAGNOSE ===")
     end)
 end
 
@@ -1590,39 +1591,40 @@ end
 --==================================================
 local function startMovingTo(target)
     if not targetIsValid(target) then return end
-    if not updateHiveOwnership() then movementStatus = 'Waiting for hive'; return end
+    if not updateHiveOwnership() then movementStatus = "Waiting for hive"; return end
     if currentTarget == target then return end
     movementGeneration += 1
     local gen = movementGeneration
-    currentTarget, movementStatus = target, 'Calculating path'
-
+    currentTarget, movementStatus = target, "Calculating path"
     task.spawn(function()
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
-            local wideMode = false
+            local wideMode = false -- plan with a bigger margin after repeated stalls
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
                 while #failedGoals > 8 do table.remove(failedGoals, 1) end
             end
 
             while gen == movementGeneration and isCurrentRun() do
-                if not updateHiveOwnership() then movementStatus = 'Waiting for hive'; break end
+                if not updateHiveOwnership() then movementStatus = "Waiting for hive"; break end
                 local hum, root = getHumanoid(), getRoot()
-                if not hum or not root or hum.Health <= 0 then movementStatus = 'Waiting for character'; break end
-                if not targetIsValid(target) then movementStatus = 'Target lost'; break end
+                if not hum or not root or hum.Health <= 0 then movementStatus = "Waiting for character"; break end
+                if not targetIsValid(target) then movementStatus = "Target lost"; break end
+
                 local rayParams = makeRayParams(target)
-                movementStatus = 'Calculating path'
+                movementStatus = "Calculating path"
                 local tpp = target.Position
-                local path, wps, perr, goal, tried, routeType = findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil)
+                local path, wps, perr, goal, tried, routeType =
+                    findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil)
                 if gen ~= movementGeneration then break end
-                if not targetIsValid(target) then movementStatus = 'Target lost'; break end
+                if not targetIsValid(target) then movementStatus = "Target lost"; break end
 
                 if not path then
-                    movementStatus = 'No route (' .. tostring(perr) .. '); retrying'
+                    movementStatus = "No route (" .. tostring(perr) .. "); retrying"
                     if canDirectApproach(target.Position, root.Position, rayParams) then
-                        movementStatus = 'Path failed; trying direct approach'
+                        movementStatus = "Path failed; trying direct approach"
                         if directApproach(target, rayParams, gen) then
-                            movementStatus = 'Reached target'
+                            movementStatus = "Reached target"
                             break
                         end
                     end
@@ -1633,94 +1635,109 @@ local function startMovingTo(target)
                     drawRoute(route, VIZ_PATH)
                     if DEBUG_PATHING then
                         local len = 0
-                        for i = 2, #route do len += (route[i].Position - route[i - 1].Position).Magnitude end
-                        print(string.format('[Route %s] kind=%s wp=%d len=%.0f toTarget=%.0f',
-                            SCRIPT_VERSION, tostring(routeType or 'ring'), #route, len, flatDistance(root.Position, target.Position)))
+                        for i = 2, #route do
+                            len += (route[i].Position - route[i - 1].Position).Magnitude
+                        end
+                        print(string.format("[Route %s] kind=%s wp=%d len=%.0f toTarget=%.0f",
+                            SCRIPT_VERSION, tostring(routeType or "ring"), #route, len,
+                            flatDistance(root.Position, target.Position)))
                     end
-                    local state = { index = 2 }
-                    movementStatus = 'Following path'
+                    local state = {index = 2}
+                    movementStatus = "Following path"
                     local followed, reason = followRoute(hum, root, route, gen, target, state)
                     if gen ~= movementGeneration then break end
-                    if followed and reason == 'End' then
+
+                    if followed and reason == "End" then
                         wideMode, stuckStreak = false, 0
                         local moved = (target.Position - tpp).Magnitude
                         local near = flatDistance(root.Position, target.Position)
                         local vertical = math.abs(root.Position.Y - target.Position.Y)
-                        local atSprout = near <= DIRECT_ARRIVE_RADIUS and vertical <= DIRECT_ARRIVE_VERTICAL
+                        local atSprout = near <= DIRECT_ARRIVE_RADIUS
+                            and vertical <= DIRECT_ARRIVE_VERTICAL
+
                         if moved > TARGET_REPATH_DISTANCE then
-                            movementStatus = 'Target moved; replanning'
+                            movementStatus = "Target moved; replanning"
                             table.clear(failedGoals)
                             approachFails = 0
                         elseif atSprout then
                             hum:MoveTo(root.Position)
-                            movementStatus = 'Reached target'
+                            movementStatus = "Reached target"
                             break
-                        elseif routeType == 'cardinal' or routeType == 'field' or routeType == 'chained' or vertical > ELEVATED_THRESHOLD then
+                        elseif routeType == "cardinal" or routeType == "field" or routeType == "chained"
+                            or vertical > ELEVATED_THRESHOLD then
+                            -- Route ended at the approach point: close the last
+                            -- stretch directly (jumping if the Sprout is elevated).
                             local arrived = false
                             if canDirectApproach(target.Position, root.Position, rayParams) then
-                                movementStatus = 'Direct approach'
+                                movementStatus = "Direct approach"
                                 arrived = directApproach(target, rayParams, gen)
                             end
                             if arrived then
-                                movementStatus = 'Reached target'
+                                movementStatus = "Reached target"
                                 break
                             end
+                            -- Didn't make it: mark this side failed so the next
+                            -- replan chooses the next-best direction.
                             approachFails += 1
                             rememberFailed(goal)
                             if approachFails >= 4 and near <= TARGET_REACHED_DISTANCE then
                                 hum:MoveTo(root.Position)
-                                movementStatus = 'Reached target'
+                                movementStatus = "Reached target"
                                 break
                             end
-                            movementStatus = 'Approach incomplete; trying another side'
+                            movementStatus = "Approach incomplete; trying another side"
                         elseif near <= TARGET_REACHED_DISTANCE then
                             hum:MoveTo(root.Position)
-                            movementStatus = 'Reached target'
+                            movementStatus = "Reached target"
                             break
                         else
-                            movementStatus = 'Approach incomplete; replanning'
+                            movementStatus = "Approach incomplete; replanning"
                             rememberFailed(goal)
                         end
                     elseif not followed then
-                        movementStatus = 'Replanning: ' .. tostring(reason)
-                        if reason == 'Stuck at waypoint' then
+                        movementStatus = "Replanning: " .. tostring(reason)
+                        if reason == "Stuck at waypoint" then
                             stuckStreak += 1
-                            rememberFailed(goal)
+                            rememberFailed(goal) -- avoid this side next time
+
+                            -- Squeeze past whatever blocked us before planning again.
                             local stuckWp = route[state.index]
                             if stuckWp then
-                                movementStatus = 'Stuck - steering around obstacle'
+                                movementStatus = "Stuck - steering around obstacle"
                                 steerToward(hum, root, stuckWp.Position, gen, target, 2.5)
                                 if gen ~= movementGeneration then break end
                             end
+
+                            -- Same place keeps blocking us: plan with a wider margin.
                             if stuckStreak >= 2 then
                                 wideMode = true
-                                movementStatus = 'Blocked; planning with a wider margin'
+                                movementStatus = "Blocked; planning with a wider margin"
                             end
                         end
                     else
                         stuckStreak = 0
-                        movementStatus = 'Replanning from waypoint'
+                        movementStatus = "Replanning from waypoint"
                     end
                 end
                 task.wait(0.05)
             end
         end, debug.traceback)
-
         if gen == movementGeneration then clearPathViz() end
         if not ok then
-            warn('[Sprout Movement] ' .. tostring(err))
+            warn("[Sprout Movement] " .. tostring(err))
             if gen == movementGeneration then
-                movementStatus = 'Movement error'
+                movementStatus = "Movement error"
                 task.wait(2)
             end
         end
         if gen == movementGeneration then
-            if movementStatus == 'Reached target' and targetIsValid(target) then
+            if movementStatus == "Reached target" and targetIsValid(target) then
                 currentTarget = target
             else
                 currentTarget = nil
-                if movementStatus ~= 'Waiting for hive' and movementStatus ~= 'Waiting for character' and movementStatus ~= 'Target lost' and movementStatus ~= 'Movement error' then
-                    movementStatus = 'Idle'
+                if movementStatus ~= "Waiting for hive" and movementStatus ~= "Waiting for character"
+                    and movementStatus ~= "Target lost" and movementStatus ~= "Movement error" then
+                    movementStatus = "Idle"
                 end
             end
         end
@@ -1735,9 +1752,8 @@ task.spawn(function()
         if movementEnabled and updateHiveOwnership() then
             local td = chooseTarget()
             if td then
-                if currentTarget ~= td.instance then
-                    startMovingTo(td.instance)
-                elseif movementStatus == 'Reached target' then
+                if currentTarget ~= td.instance then startMovingTo(td.instance)
+                elseif movementStatus == "Reached target" then
                     local root = getRoot()
                     if root and flatDistance(root.Position, td.instance.Position) > TARGET_REACHED_DISTANCE then
                         currentTarget = nil
@@ -1746,101 +1762,119 @@ task.spawn(function()
                 end
             else
                 if currentTarget then stopMovement() end
-                movementStatus = 'No eligible Sprout'
+                movementStatus = "No eligible Sprout"
             end
         else
             if currentTarget then stopMovement() end
-            movementStatus = 'Waiting for hive'
+            movementStatus = "Waiting for hive"
         end
         task.wait(MOVEMENT_UPDATE_RATE)
     end
 end)
 
 --==================================================
--- HTTP SERVER SEARCH & SERVER HOP
+-- HTTP SERVER SEARCH
 --==================================================
 local function getServers()
-    local url = 'https://games.roblox.com/v1/games/' .. PlaceId .. '/servers/Public?sortOrder=Asc&limit=100'
-    local rq = (typeof(request) == 'function' and request) or (typeof(http_request) == 'function' and http_request) or (typeof(syn) == 'table' and typeof(syn.request) == 'function' and syn.request) or (typeof(fluxus) == 'table' and typeof(fluxus.request) == 'function' and fluxus.request)
+    local url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+    local rq =
+        (typeof(request) == "function" and request) or
+        (typeof(http_request) == "function" and http_request) or
+        (typeof(syn) == "table" and typeof(syn.request) == "function" and syn.request) or
+        (typeof(fluxus) == "table" and typeof(fluxus.request) == "function" and fluxus.request)
     local body
     if rq then
-        local r = rq({ Url = url, Method = 'GET' })
-        if not r then error('HTTP request returned no response') end
+        local r = rq({Url = url, Method = "GET"})
+        if not r then error("HTTP request returned no response") end
         local st = r.StatusCode or r.Status
-        if st and tonumber(st) ~= 200 then error('HTTP status: ' .. tostring(st)) end
+        if st and tonumber(st) ~= 200 then error("HTTP status: " .. tostring(st)) end
         body = r.Body or r.body
-    elseif typeof(game.HttpGet) == 'function' then
+    elseif typeof(game.HttpGet) == "function" then
         body = game:HttpGet(url)
-    else
-        error('No supported HTTP request method found')
-    end
-    if type(body) ~= 'string' or body == '' then error('Empty server-list response') end
+    else error("No supported HTTP request method found") end
+    if type(body) ~= "string" or body == "" then error("Empty server-list response") end
     local d = HttpService:JSONDecode(body)
-    if type(d) ~= 'table' or type(d.data) ~= 'table' then error('Invalid server-list response') end
+    if type(d) ~= "table" or type(d.data) ~= "table" then error("Invalid server-list response") end
     return d.data
 end
 
+--==================================================
+-- SERVER HOP
+--==================================================
 local function hopToRandomServer(force, resetAfterLoot)
     if hopping then return end
-    if not force and not updateHiveOwnership() then notify('Waiting for hive before automatic hopping.'); return end
+    if not force and not updateHiveOwnership() then
+        notify("Waiting for a hive before automatic hopping."); return
+    end
     if not force and not autoHoppingEnabled then return end
-    if not force and scan() then noSproutSince = os.clock(); lootGraceActive = false; return end
+    if not force and scan() then
+        noSproutSince = os.clock(); lootGraceActive = false; return
+    end
     hopping = true
-    notify('Searching for a random server...')
+    notify("Searching for a random server...")
     task.spawn(function()
         local ok, servers = pcall(getServers)
         if not ok then
-            notify('Server search failed: ' .. tostring(servers))
+            notify("Server search failed: " .. tostring(servers))
             hopping, noSproutSince = false, os.clock(); return
         end
-        if not force and not autoHoppingEnabled then hopping = false; notify('Automatic hopping stopped.'); return end
+        if not force and not autoHoppingEnabled then
+            hopping = false; notify("Automatic hopping stopped."); return
+        end
         local cands = {}
         for _, s in ipairs(servers) do
-            if s.id and s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then
+            if s.id and s.id ~= game.JobId and s.playing and s.maxPlayers
+                and s.playing < s.maxPlayers then
                 table.insert(cands, s)
             end
         end
         if #cands == 0 then
-            notify('No available servers found.')
+            notify("No available servers found.")
             hopping, noSproutSince = false, os.clock(); return
         end
         local tgt = cands[math.random(1, #cands)]
         if resetAfterLoot then
             if not force and not autoHoppingEnabled then hopping = false; return end
-            if scan() then hopping, noSproutSince, lootGraceActive = false, os.clock(), false; return end
+            if scan() then
+                hopping, noSproutSince, lootGraceActive = false, os.clock(), false; return
+            end
             resetCharacter()
         end
-        if not force and not autoHoppingEnabled then hopping = false; notify('Automatic hopping stopped.'); return end
-        notify('Joining random server...')
+        if not force and not autoHoppingEnabled then
+            hopping = false; notify("Automatic hopping stopped."); return
+        end
+        notify("Joining random server...")
         queueReload()
-        local tok, terr = pcall(function() TeleportService:TeleportToPlaceInstance(PlaceId, tgt.id, Player) end)
+        local tok, terr = pcall(function()
+            TeleportService:TeleportToPlaceInstance(PlaceId, tgt.id, Player)
+        end)
         if not tok then
-            notify('Teleport failed: ' .. tostring(terr))
+            notify("Teleport failed: " .. tostring(terr))
             hopping, noSproutSince = false, os.clock()
         end
     end)
 end
 
 --==================================================
--- GUI HELPERS & MAIN INTERFACE
+-- GUI HELPERS
 --==================================================
-local oldGui = CoreGui:FindFirstChild('SproutFinderControls')
+local oldGui = CoreGui:FindFirstChild("SproutFinderControls")
 if oldGui then oldGui:Destroy() end
 
-local screen = Instance.new('ScreenGui')
-screen.Name = 'SproutFinderControls'
+local screen = Instance.new("ScreenGui")
+screen.Name = "SproutFinderControls"
 screen.ResetOnSpawn = false
 screen.Parent = CoreGui
 
 local function addCorner(obj, r)
-    local c = Instance.new('UICorner')
+    local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, r or 6)
     c.Parent = obj
     return c
 end
 
 local function makeBtn(parent, name, text, size, pos, col, ts)
-    local b = Instance.new('TextButton')
+    local b = Instance.new("TextButton")
     b.Name = name; b.Size = size; b.Position = pos or UDim2.fromOffset(0, 0)
     b.BackgroundColor3 = col or Color3.fromRGB(35, 120, 65)
     b.TextColor3 = Color3.new(1, 1, 1)
@@ -1852,9 +1886,11 @@ local function makeBtn(parent, name, text, size, pos, col, ts)
     return b
 end
 
--- COMPACT MAIN PANEL
-local mainPanel = Instance.new('Frame')
-mainPanel.Name = 'MainPanel'
+--==================================================
+-- COMPACT MAIN PANEL (top-right, collapsible)
+--==================================================
+local mainPanel = Instance.new("Frame")
+mainPanel.Name = "MainPanel"
 mainPanel.AnchorPoint = Vector2.new(1, 0)
 mainPanel.Position = UDim2.new(1, -6, 0, 6)
 mainPanel.Size = UDim2.fromOffset(170, 0)
@@ -1865,191 +1901,326 @@ mainPanel.BorderSizePixel = 0
 mainPanel.Parent = screen
 addCorner(mainPanel, 10)
 
-local mainLayout = Instance.new('UIListLayout')
+local mainLayout = Instance.new("UIListLayout")
 mainLayout.Padding = UDim.new(0, 3)
 mainLayout.SortOrder = Enum.SortOrder.LayoutOrder
 mainLayout.Parent = mainPanel
 
-local mainPad = Instance.new('UIPadding')
-mainPad.PaddingTop = UDim.new(0, 4); mainPad.PaddingBottom = UDim.new(0, 4)
-mainPad.PaddingLeft = UDim.new(0, 4); mainPad.PaddingRight = UDim.new(0, 4)
+local mainPad = Instance.new("UIPadding")
+mainPad.PaddingTop = UDim.new(0, 4)
+mainPad.PaddingBottom = UDim.new(0, 4)
+mainPad.PaddingLeft = UDim.new(0, 4)
+mainPad.PaddingRight = UDim.new(0, 4)
 mainPad.Parent = mainPanel
 
-local header = makeBtn(mainPanel, 'Header', 'SPROUT FINDER ▾', UDim2.new(1, 0, 0, 22), UDim2.fromOffset(0, 0), Color3.fromRGB(40, 55, 75), 11)
+local header = makeBtn(mainPanel, "Header", "SPROUT FINDER  ▾",
+    UDim2.new(1, 0, 0, 22), UDim2.fromOffset(0, 0), Color3.fromRGB(40, 55, 75), 11)
 header.LayoutOrder = 1
+
 local collapsedChildren = {}
 
 local function setPanelCollapsed(c)
     for _, ch in ipairs(collapsedChildren) do ch.Visible = not c end
-    header.Text = c and 'SPROUT FINDER ▸' or 'SPROUT FINDER ▾'
+    header.Text = c and "SPROUT FINDER  ▸" or "SPROUT FINDER  ▾"
 end
-header.Activated:Connect(function() setPanelCollapsed(mainLayout.AbsoluteContentSize.Y > 30 and true or false) end)
 
-local hopButton = makeBtn(mainPanel, 'FindRandomServer', 'HOP NOW', UDim2.new(1, 0, 0, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(35, 120, 65), 13)
+header.Activated:Connect(function()
+    setPanelCollapsed(mainLayout.AbsoluteContentSize.Y > 30 and true or false)
+end)
+
+local hopButton = makeBtn(mainPanel, "FindRandomServer", "HOP NOW",
+    UDim2.new(1, 0, 0, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(35, 120, 65), 13)
 hopButton.LayoutOrder = 2
 table.insert(collapsedChildren, hopButton)
 
-local timerLabel = Instance.new('TextLabel')
-timerLabel.Name = 'AutoHopTimer'; timerLabel.Size = UDim2.new(1, 0, 0, 20)
-timerLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 20); timerLabel.BackgroundTransparency = 0.1
-timerLabel.TextColor3 = Color3.fromRGB(130, 255, 150); timerLabel.TextSize = 10
-timerLabel.Font = Enum.Font.GothamBold; timerLabel.Text = 'CHECKING HIVE...'
-timerLabel.LayoutOrder = 3; timerLabel.Parent = mainPanel
+local timerLabel = Instance.new("TextLabel")
+timerLabel.Name = "AutoHopTimer"
+timerLabel.Size = UDim2.new(1, 0, 0, 20)
+timerLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 20)
+timerLabel.BackgroundTransparency = 0.1
+timerLabel.TextColor3 = Color3.fromRGB(130, 255, 150)
+timerLabel.TextSize = 10
+timerLabel.Font = Enum.Font.GothamBold
+timerLabel.Text = "CHECKING HIVE..."
+timerLabel.LayoutOrder = 3
+timerLabel.Parent = mainPanel
 addCorner(timerLabel, 6)
 table.insert(collapsedChildren, timerLabel)
 
-local movementLabel = Instance.new('TextLabel')
-movementLabel.Name = 'MovementStatus'; movementLabel.Size = UDim2.new(1, 0, 0, 18)
-movementLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 20); movementLabel.BackgroundTransparency = 0.1
-movementLabel.TextColor3 = Color3.fromRGB(150, 210, 255); movementLabel.TextSize = 9
-movementLabel.Font = Enum.Font.GothamBold; movementLabel.Text = 'MOVEMENT: IDLE'
-movementLabel.LayoutOrder = 4; movementLabel.Parent = mainPanel
+local movementLabel = Instance.new("TextLabel")
+movementLabel.Name = "MovementStatus"
+movementLabel.Size = UDim2.new(1, 0, 0, 18)
+movementLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 20)
+movementLabel.BackgroundTransparency = 0.1
+movementLabel.TextColor3 = Color3.fromRGB(150, 210, 255)
+movementLabel.TextSize = 9
+movementLabel.Font = Enum.Font.GothamBold
+movementLabel.Text = "MOVEMENT: IDLE"
+movementLabel.LayoutOrder = 4
+movementLabel.Parent = mainPanel
 addCorner(movementLabel, 6)
 table.insert(collapsedChildren, movementLabel)
 
-local row1 = Instance.new('Frame')
-row1.Name = 'Row1'; row1.Size = UDim2.new(1, 0, 0, 26); row1.BackgroundTransparency = 1; row1.LayoutOrder = 5; row1.Parent = mainPanel
+-- Two-column button rows
+local row1 = Instance.new("Frame")
+row1.Name = "Row1"
+row1.Size = UDim2.new(1, 0, 0, 26)
+row1.BackgroundTransparency = 1
+row1.LayoutOrder = 5
+row1.Parent = mainPanel
 table.insert(collapsedChildren, row1)
-local row1Layout = Instance.new('UIListLayout')
-row1Layout.FillDirection = Enum.FillDirection.Horizontal; row1Layout.Padding = UDim.new(0, 4); row1Layout.SortOrder = Enum.SortOrder.LayoutOrder; row1Layout.Parent = row1
-local stopButton = makeBtn(row1, 'StopButton', 'STOP', UDim2.fromOffset(81, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(160, 55, 55), 12)
+
+local row1Layout = Instance.new("UIListLayout")
+row1Layout.FillDirection = Enum.FillDirection.Horizontal
+row1Layout.Padding = UDim.new(0, 4)
+row1Layout.SortOrder = Enum.SortOrder.LayoutOrder
+row1Layout.Parent = row1
+
+local stopButton = makeBtn(row1, "StopButton", "STOP",
+    UDim2.fromOffset(81, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(160, 55, 55), 12)
 stopButton.LayoutOrder = 1
-local menuButton = makeBtn(row1, 'MenuButton', 'MENU', UDim2.fromOffset(81, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 80, 145), 12)
+
+local menuButton = makeBtn(row1, "MenuButton", "MENU",
+    UDim2.fromOffset(81, 26), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 80, 145), 12)
 menuButton.LayoutOrder = 2
 
-local row2 = Instance.new('Frame')
-row2.Name = 'Row2'; row2.Size = UDim2.new(1, 0, 0, 24); row2.BackgroundTransparency = 1; row2.LayoutOrder = 6; row2.Parent = mainPanel
+local row2 = Instance.new("Frame")
+row2.Name = "Row2"
+row2.Size = UDim2.new(1, 0, 0, 24)
+row2.BackgroundTransparency = 1
+row2.LayoutOrder = 6
+row2.Parent = mainPanel
 table.insert(collapsedChildren, row2)
-local row2Layout = Instance.new('UIListLayout')
-row2Layout.FillDirection = Enum.FillDirection.Horizontal; row2Layout.Padding = UDim.new(0, 4); row2Layout.SortOrder = Enum.SortOrder.LayoutOrder; row2Layout.Parent = row2
-local pathVizButton = makeBtn(row2, 'PathVizToggle', 'VIZ: ' .. (SHOW_PATH_VISUAL and 'ON' or 'OFF'), UDim2.fromOffset(81, 24), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 110, 90), 10)
+
+local row2Layout = Instance.new("UIListLayout")
+row2Layout.FillDirection = Enum.FillDirection.Horizontal
+row2Layout.Padding = UDim.new(0, 4)
+row2Layout.SortOrder = Enum.SortOrder.LayoutOrder
+row2Layout.Parent = row2
+
+local pathVizButton = makeBtn(row2, "PathVizToggle",
+    "VIZ: " .. (SHOW_PATH_VISUAL and "ON" or "OFF"),
+    UDim2.fromOffset(81, 24), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 110, 90), 10)
 pathVizButton.LayoutOrder = 1
 pathVizButton.Activated:Connect(function()
     SHOW_PATH_VISUAL = not SHOW_PATH_VISUAL
-    pathVizButton.Text = 'VIZ: ' .. (SHOW_PATH_VISUAL and 'ON' or 'OFF')
+    pathVizButton.Text = "VIZ: " .. (SHOW_PATH_VISUAL and "ON" or "OFF")
     if not SHOW_PATH_VISUAL then clearPathViz() end
 end)
-local logToggleButton = makeBtn(row2, 'LogToggle', 'LOG: OFF', UDim2.fromOffset(81, 24), UDim2.fromOffset(0, 0), Color3.fromRGB(60, 60, 80), 10)
+
+local logToggleButton = makeBtn(row2, "LogToggle",
+    "LOG: OFF", UDim2.fromOffset(81, 24), UDim2.fromOffset(0, 0),
+    Color3.fromRGB(60, 60, 80), 10)
 logToggleButton.LayoutOrder = 2
 
-local buildLabel = Instance.new('TextLabel')
-buildLabel.Name = 'BuildVersion'; buildLabel.Size = UDim2.new(1, 0, 0, 14); buildLabel.BackgroundTransparency = 1
-buildLabel.TextColor3 = Color3.fromRGB(255, 220, 120); buildLabel.TextSize = 9; buildLabel.Font = Enum.Font.GothamBold
-buildLabel.Text = 'BUILD: ' .. SCRIPT_VERSION; buildLabel.LayoutOrder = 7; buildLabel.Parent = mainPanel
+local buildLabel = Instance.new("TextLabel")
+buildLabel.Name = "BuildVersion"
+buildLabel.Size = UDim2.new(1, 0, 0, 14)
+buildLabel.BackgroundTransparency = 1
+buildLabel.TextColor3 = Color3.fromRGB(255, 220, 120)
+buildLabel.TextSize = 9
+buildLabel.Font = Enum.Font.GothamBold
+buildLabel.Text = "BUILD: " .. SCRIPT_VERSION
+buildLabel.LayoutOrder = 7
+buildLabel.Parent = mainPanel
 table.insert(collapsedChildren, buildLabel)
 
-local scriptDiagLabel = Instance.new('TextLabel')
-scriptDiagLabel.Name = 'ScriptDiag'; scriptDiagLabel.Size = UDim2.new(1, 0, 0, 26)
-scriptDiagLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 28); scriptDiagLabel.BackgroundTransparency = 0.1
-scriptDiagLabel.TextColor3 = Color3.fromRGB(200, 200, 230); scriptDiagLabel.TextSize = 8; scriptDiagLabel.Font = Enum.Font.Code
-scriptDiagLabel.Text = 'DIAG: starting...'; scriptDiagLabel.TextXAlignment = Enum.TextXAlignment.Left; scriptDiagLabel.TextWrapped = true
-scriptDiagLabel.LayoutOrder = 8; scriptDiagLabel.Parent = mainPanel
+local scriptDiagLabel = Instance.new("TextLabel")
+scriptDiagLabel.Name = "ScriptDiag"
+scriptDiagLabel.Size = UDim2.new(1, 0, 0, 26)
+scriptDiagLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
+scriptDiagLabel.BackgroundTransparency = 0.1
+scriptDiagLabel.TextColor3 = Color3.fromRGB(200, 200, 230)
+scriptDiagLabel.TextSize = 8
+scriptDiagLabel.Font = Enum.Font.Code
+scriptDiagLabel.Text = "DIAG: starting..."
+scriptDiagLabel.TextXAlignment = Enum.TextXAlignment.Left
+scriptDiagLabel.TextWrapped = true
+scriptDiagLabel.LayoutOrder = 8
+scriptDiagLabel.Parent = mainPanel
 addCorner(scriptDiagLabel, 6)
 table.insert(collapsedChildren, scriptDiagLabel)
 
--- LOG PANEL
-local logPanel = Instance.new('ScrollingFrame')
-logPanel.Name = 'LogPanel'; logPanel.Size = UDim2.new(0.62, -12, 0.34, -12); logPanel.Position = UDim2.new(0, 6, 1, -6)
-logPanel.AnchorPoint = Vector2.new(0, 1); logPanel.BackgroundColor3 = Color3.fromRGB(10, 12, 16); logPanel.BackgroundTransparency = 0.15
-logPanel.BorderSizePixel = 0; logPanel.ScrollBarThickness = 6; logPanel.CanvasSize = UDim2.new(0, 0, 0, 0); logPanel.Visible = false; logPanel.Parent = screen
+--==================================================
+-- LOG PANEL (bottom-left, overlay)
+--==================================================
+local logPanel = Instance.new("ScrollingFrame")
+logPanel.Name = "LogPanel"
+logPanel.Size = UDim2.new(0.62, -12, 0.34, -12)
+logPanel.Position = UDim2.new(0, 6, 1, -6)
+logPanel.AnchorPoint = Vector2.new(0, 1)
+logPanel.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+logPanel.BackgroundTransparency = 0.15
+logPanel.BorderSizePixel = 0
+logPanel.ScrollBarThickness = 6
+logPanel.CanvasSize = UDim2.new(0, 0, 0, 0)
+logPanel.Visible = false
+logPanel.Parent = screen
 addCorner(logPanel, 8)
 
-local logLayout = Instance.new('UIListLayout')
-logLayout.SortOrder = Enum.SortOrder.LayoutOrder; logLayout.Padding = UDim.new(0, 1); logLayout.Parent = logPanel
+local logLayout = Instance.new("UIListLayout")
+logLayout.SortOrder = Enum.SortOrder.LayoutOrder
+logLayout.Padding = UDim.new(0, 1)
+logLayout.Parent = logPanel
 
-local logHeader = Instance.new('Frame')
-logHeader.Name = 'Header'; logHeader.Size = UDim2.new(1, -8, 0, 24); logHeader.Position = UDim2.fromOffset(4, 4); logHeader.BackgroundTransparency = 1; logHeader.Parent = logPanel
-local diagButton = makeBtn(logHeader, 'DiagButton', 'DIAGNOSE', UDim2.fromOffset(110, 22), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 90, 145), 10)
+local logHeader = Instance.new("Frame")
+logHeader.Name = "Header"
+logHeader.Size = UDim2.new(1, -8, 0, 24)
+logHeader.Position = UDim2.fromOffset(4, 4)
+logHeader.BackgroundTransparency = 1
+logHeader.Parent = logPanel
+
+local diagButton = makeBtn(logHeader, "DiagButton", "DIAGNOSE",
+    UDim2.fromOffset(110, 22), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 90, 145), 10)
 diagButton.Activated:Connect(runDiagnosis)
+
 local logLabels = {}
-local clearLogButton = makeBtn(logHeader, 'ClearLog', 'CLEAR', UDim2.fromOffset(60, 22), UDim2.fromOffset(116, 0), Color3.fromRGB(90, 55, 55), 10)
+local clearLogButton = makeBtn(logHeader, "ClearLog", "CLEAR",
+    UDim2.fromOffset(60, 22), UDim2.fromOffset(116, 0), Color3.fromRGB(90, 55, 55), 10)
 clearLogButton.Activated:Connect(function()
     table.clear(sfLogLines)
-    for _, ch in ipairs(logPanel:GetChildren()) do if ch:IsA('TextLabel') then ch:Destroy() end end
+    for _, ch in ipairs(logPanel:GetChildren()) do
+        if ch:IsA("TextLabel") then ch:Destroy() end
+    end
     logPanel.CanvasSize = UDim2.new(0, 0, 0, 0)
     table.clear(logLabels)
 end)
 
 logToggleButton.Activated:Connect(function()
     logPanel.Visible = not logPanel.Visible
-    logToggleButton.Text = logPanel.Visible and 'LOG: ON' or 'LOG: OFF'
+    logToggleButton.Text = logPanel.Visible and "LOG: ON" or "LOG: OFF"
 end)
 
 local logLineCount = 0
 local function appendLogLine(line)
-    local lbl = Instance.new('TextLabel')
-    lbl.Name = 'LogLine_' .. logLineCount
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = "LogLine_" .. logLineCount
     logLineCount += 1
-    lbl.Size = UDim2.new(1, -8, 0, 13); lbl.BackgroundTransparency = 1
-    if line:find('%[WARN%]') then
-        lbl.TextColor3 = Color3.fromRGB(255, 150, 150)
-    elseif line:find('=== DIAGNOSE') or line:find('=== END') then
+    lbl.Size = UDim2.new(1, -8, 0, 13)
+    lbl.BackgroundTransparency = 1
+    if line:find("%[WARN%]") then lbl.TextColor3 = Color3.fromRGB(255, 150, 150)
+    elseif line:find("=== DIAGNOSE") or line:find("=== END") then
         lbl.TextColor3 = Color3.fromRGB(255, 220, 120)
-    else
-        lbl.TextColor3 = Color3.fromRGB(180, 220, 255)
-    end
-    lbl.TextSize = 9; lbl.Font = Enum.Font.Code; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.TextTruncate = Enum.TextTruncate.AtEnd
-    lbl.Text = line; lbl.LayoutOrder = logLineCount; lbl.Parent = logPanel
+    else lbl.TextColor3 = Color3.fromRGB(180, 220, 255) end
+    lbl.TextSize = 9
+    lbl.Font = Enum.Font.Code
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Text = line
+    lbl.LayoutOrder = logLineCount
+    lbl.Parent = logPanel
     table.insert(logLabels, lbl)
     while #logLabels > 200 do
         local old = table.remove(logLabels, 1)
         if old then old:Destroy() end
     end
     logPanel.CanvasSize = UDim2.new(0, 0, 0, logLayout.AbsoluteContentSize.Y + 30)
-    logPanel.CanvasPosition = Vector2.new(0, math.max(0, logLayout.AbsoluteContentSize.Y - logPanel.AbsoluteSize.Y + 40))
+    logPanel.CanvasPosition = Vector2.new(0, math.max(0,
+        logLayout.AbsoluteContentSize.Y - logPanel.AbsoluteSize.Y + 40))
 end
-
 table.insert(sfLogListeners, appendLogLine)
 for _, line in ipairs(sfLogLines) do appendLogLine(line) end
 
--- SETTINGS MENU
-local menu = Instance.new('Frame')
-menu.Name = 'SproutSettingsMenu'; menu.Size = UDim2.new(0.94, 0, 0.82, 0); menu.Position = UDim2.fromScale(0.5, 0.5)
-menu.AnchorPoint = Vector2.new(0.5, 0.5); menu.BackgroundColor3 = Color3.fromRGB(24, 28, 35); menu.Visible = false; menu.Parent = screen
+--==================================================
+-- SETTINGS MENU (compact, fits any screen)
+--==================================================
+local menu = Instance.new("Frame")
+menu.Name = "SproutSettingsMenu"
+menu.Size = UDim2.new(0.94, 0, 0.82, 0)
+menu.Position = UDim2.fromScale(0.5, 0.5)
+menu.AnchorPoint = Vector2.new(0.5, 0.5)
+menu.BackgroundColor3 = Color3.fromRGB(24, 28, 35)
+menu.Visible = false
+menu.Parent = screen
 addCorner(menu, 10)
 
-local menuLayout = Instance.new('UIListLayout')
-menuLayout.Padding = UDim.new(0, 4); menuLayout.SortOrder = Enum.SortOrder.LayoutOrder; menuLayout.Parent = menu
-local menuPad = Instance.new('UIPadding')
-menuPad.PaddingTop = UDim.new(0, 6); menuPad.PaddingBottom = UDim.new(0, 6)
-menuPad.PaddingLeft = UDim.new(0, 6); menuPad.PaddingRight = UDim.new(0, 6); menuPad.Parent = menu
+local menuLayout = Instance.new("UIListLayout")
+menuLayout.Padding = UDim.new(0, 4)
+menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
+menuLayout.Parent = menu
 
-local titleRow = Instance.new('Frame')
-titleRow.Name = 'TitleRow'; titleRow.Size = UDim2.new(1, 0, 0, 26); titleRow.BackgroundTransparency = 1; titleRow.LayoutOrder = 1; titleRow.Parent = menu
-local menuTitle = Instance.new('TextLabel')
-menuTitle.Size = UDim2.new(1, -32, 1, 0); menuTitle.Position = UDim2.fromOffset(2, 0); menuTitle.BackgroundTransparency = 1
-menuTitle.Text = 'SETTINGS | ' .. SCRIPT_VERSION; menuTitle.TextColor3 = Color3.new(1, 1, 1); menuTitle.Font = Enum.Font.GothamBold
-menuTitle.TextSize = 13; menuTitle.TextXAlignment = Enum.TextXAlignment.Left; menuTitle.Parent = titleRow
-local closeButton = makeBtn(titleRow, 'CloseMenu', 'X', UDim2.fromOffset(26, 26), UDim2.new(1, -26, 0, 0), Color3.fromRGB(130, 55, 55), 14)
+local menuPad = Instance.new("UIPadding")
+menuPad.PaddingTop = UDim.new(0, 6)
+menuPad.PaddingBottom = UDim.new(0, 6)
+menuPad.PaddingLeft = UDim.new(0, 6)
+menuPad.PaddingRight = UDim.new(0, 6)
+menuPad.Parent = menu
+
+-- Title row with close X
+local titleRow = Instance.new("Frame")
+titleRow.Name = "TitleRow"
+titleRow.Size = UDim2.new(1, 0, 0, 26)
+titleRow.BackgroundTransparency = 1
+titleRow.LayoutOrder = 1
+titleRow.Parent = menu
+
+local menuTitle = Instance.new("TextLabel")
+menuTitle.Size = UDim2.new(1, -32, 1, 0)
+menuTitle.Position = UDim2.fromOffset(2, 0)
+menuTitle.BackgroundTransparency = 1
+menuTitle.Text = "SETTINGS  |  " .. SCRIPT_VERSION
+menuTitle.TextColor3 = Color3.new(1, 1, 1)
+menuTitle.Font = Enum.Font.GothamBold
+menuTitle.TextSize = 13
+menuTitle.TextXAlignment = Enum.TextXAlignment.Left
+menuTitle.Parent = titleRow
+
+local closeButton = makeBtn(titleRow, "CloseMenu", "X",
+    UDim2.fromOffset(26, 26), UDim2.new(1, -26, 0, 0),
+    Color3.fromRGB(130, 55, 55), 14)
 closeButton.Activated:Connect(function() menu.Visible = false end)
 
-local tabsRow = Instance.new('Frame')
-tabsRow.Name = 'TabsRow'; tabsRow.Size = UDim2.new(1, 0, 0, 26); tabsRow.BackgroundTransparency = 1; tabsRow.LayoutOrder = 2; tabsRow.Parent = menu
-local tabsLayout = Instance.new('UIListLayout')
-tabsLayout.FillDirection = Enum.FillDirection.Horizontal; tabsLayout.Padding = UDim.new(0, 3); tabsLayout.SortOrder = Enum.SortOrder.LayoutOrder; tabsLayout.Parent = tabsRow
+-- Tabs row (3 equal buttons)
+local tabsRow = Instance.new("Frame")
+tabsRow.Name = "TabsRow"
+tabsRow.Size = UDim2.new(1, 0, 0, 26)
+tabsRow.BackgroundTransparency = 1
+tabsRow.LayoutOrder = 2
+tabsRow.Parent = menu
+
+local tabsLayout = Instance.new("UIListLayout")
+tabsLayout.FillDirection = Enum.FillDirection.Horizontal
+tabsLayout.Padding = UDim.new(0, 3)
+tabsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+tabsLayout.Parent = tabsRow
 
 local function tabBtn(name, text, col)
-    return makeBtn(tabsRow, name, text, UDim2.new(1 / 3, -2, 1, 0), UDim2.fromOffset(0, 0), col, 11)
+    local b = makeBtn(tabsRow, name, text, UDim2.new(1/3, -2, 1, 0),
+        UDim2.fromOffset(0, 0), col, 11)
+    return b
 end
-local fieldTab = tabBtn('FieldsTab', 'FIELDS', Color3.fromRGB(45, 110, 70))
-local typeTab = tabBtn('TypesTab', 'TYPES', Color3.fromRGB(75, 65, 105))
-local priorityTab = tabBtn('PriorityTab', 'PRIORITY', Color3.fromRGB(100, 75, 45))
 
-local allButton = makeBtn(menu, 'SelectAll', 'ALL', UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 0), Color3.fromRGB(35, 120, 65), 11)
+local fieldTab = tabBtn("FieldsTab", "FIELDS", Color3.fromRGB(45, 110, 70))
+local typeTab = tabBtn("TypesTab", "TYPES", Color3.fromRGB(75, 65, 105))
+local priorityTab = tabBtn("PriorityTab", "PRIORITY", Color3.fromRGB(100, 75, 45))
+
+-- ALL button (full width)
+local allButton = makeBtn(menu, "SelectAll", "ALL",
+    UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 0), Color3.fromRGB(35, 120, 65), 11)
 allButton.LayoutOrder = 3
 
-local selectionList = Instance.new('ScrollingFrame')
-selectionList.Name = 'SelectionList'; selectionList.Size = UDim2.new(1, 0, 1, -110); selectionList.BackgroundColor3 = Color3.fromRGB(17, 20, 26)
-selectionList.BorderSizePixel = 0; selectionList.ScrollBarThickness = 5; selectionList.CanvasSize = UDim2.new(0, 0, 0, 0); selectionList.LayoutOrder = 4; selectionList.Parent = menu
+-- Selection list
+local selectionList = Instance.new("ScrollingFrame")
+selectionList.Name = "SelectionList"
+selectionList.Size = UDim2.new(1, 0, 1, -110)
+selectionList.BackgroundColor3 = Color3.fromRGB(17, 20, 26)
+selectionList.BorderSizePixel = 0
+selectionList.ScrollBarThickness = 5
+selectionList.CanvasSize = UDim2.new(0, 0, 0, 0)
+selectionList.LayoutOrder = 4
+selectionList.Parent = menu
 addCorner(selectionList, 6)
 
-local listLayout = Instance.new('UIGridLayout')
-listLayout.CellSize = UDim2.new(0.5, -4, 0, 30); listLayout.CellPadding = UDim2.fromOffset(4, 4); listLayout.SortOrder = Enum.SortOrder.LayoutOrder; listLayout.Parent = selectionList
-listLayout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+local listLayout = Instance.new("UIGridLayout")
+listLayout.CellSize = UDim2.new(0.5, -4, 0, 30)
+listLayout.CellPadding = UDim2.fromOffset(4, 4)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = selectionList
+listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
     selectionList.CanvasSize = UDim2.new(0, 0, 0, listLayout.AbsoluteContentSize.Y + 8)
 end)
 
-local activeTab = 'FIELDS'
+local activeTab = "FIELDS"
 local fieldRows, typeRows = {}, {}
 
 local function clearRows()
@@ -2060,35 +2231,41 @@ local function clearRows()
 end
 
 local function updateMenuButtons()
-    fieldTab.BackgroundColor3 = activeTab == 'FIELDS' and Color3.fromRGB(45, 110, 70) or Color3.fromRGB(55, 55, 70)
-    typeTab.BackgroundColor3 = activeTab == 'TYPES' and Color3.fromRGB(100, 70, 130) or Color3.fromRGB(55, 55, 70)
-    priorityTab.BackgroundColor3 = activeTab == 'PRIORITY' and Color3.fromRGB(140, 95, 45) or Color3.fromRGB(65, 55, 70)
-    allButton.Visible = activeTab ~= 'PRIORITY'
-    allButton.Text = activeTab == 'FIELDS' and 'ALL FIELDS' or 'ALL TYPES'
-    listLayout.CellSize = activeTab == 'PRIORITY' and UDim2.new(1, -4, 0, 34) or UDim2.new(0.5, -4, 0, 30)
+    fieldTab.BackgroundColor3 = activeTab == "FIELDS" and Color3.fromRGB(45,110,70) or Color3.fromRGB(55,55,70)
+    typeTab.BackgroundColor3 = activeTab == "TYPES" and Color3.fromRGB(100,70,130) or Color3.fromRGB(55,55,70)
+    priorityTab.BackgroundColor3 = activeTab == "PRIORITY" and Color3.fromRGB(140,95,45) or Color3.fromRGB(65,55,45)
+    allButton.Visible = activeTab ~= "PRIORITY"
+    allButton.Text = activeTab == "FIELDS" and "ALL FIELDS" or "ALL TYPES"
+    listLayout.CellSize = activeTab == "PRIORITY"
+        and UDim2.new(1, -4, 0, 34)
+        or UDim2.new(0.5, -4, 0, 30)
 end
 
 local function updateFieldRows()
     for n, r in pairs(fieldRows) do
         local c = allFieldsSelected or selectedFields[n]
-        r.Text = (c and '✓ ' or '') .. n
-        r.BackgroundColor3 = c and Color3.fromRGB(40, 105, 65) or Color3.fromRGB(45, 50, 60)
+        r.Text = (c and "✓ " or "") .. n
+        r.BackgroundColor3 = c and Color3.fromRGB(40,105,65) or Color3.fromRGB(45,50,60)
     end
 end
 
 local function updateTypeRows()
     for n, r in pairs(typeRows) do
         local c = allTypesSelected or selectedTypes[n]
-        r.Text = (c and '✓ ' or '') .. n
-        r.BackgroundColor3 = c and Color3.fromRGB(100, 65, 130) or Color3.fromRGB(45, 50, 60)
+        r.Text = (c and "✓ " or "") .. n
+        r.BackgroundColor3 = c and Color3.fromRGB(100,65,130) or Color3.fromRGB(45,50,60)
     end
 end
 
 local function rebuildFieldList()
     clearRows()
     for i, n in ipairs(availableFields) do
-        local r = makeBtn(selectionList, 'Field_' .. i, '', UDim2.new(0, 0, 0, 30), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 50, 60), 10)
-        r.LayoutOrder = i; r.TextXAlignment = Enum.TextXAlignment.Left; r.TextSize = 10; r.Font = Enum.Font.Gotham
+        local r = makeBtn(selectionList, "Field_" .. i, "", UDim2.new(0, 0, 0, 30),
+            UDim2.fromOffset(0, 0), Color3.fromRGB(45,50,60), 10)
+        r.LayoutOrder = i
+        r.TextXAlignment = Enum.TextXAlignment.Left
+        r.TextSize = 10
+        r.Font = Enum.Font.Gotham
         r.Activated:Connect(function()
             if allFieldsSelected then
                 allFieldsSelected = false
@@ -2106,8 +2283,12 @@ end
 local function rebuildTypeList()
     clearRows()
     for i, n in ipairs(sproutTypes) do
-        local r = makeBtn(selectionList, 'Type_' .. i, '', UDim2.new(0, 0, 0, 30), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 50, 60), 10)
-        r.LayoutOrder = i; r.TextXAlignment = Enum.TextXAlignment.Left; r.TextSize = 10; r.Font = Enum.Font.Gotham
+        local r = makeBtn(selectionList, "Type_" .. i, "", UDim2.new(0, 0, 0, 30),
+            UDim2.fromOffset(0, 0), Color3.fromRGB(45,50,60), 10)
+        r.LayoutOrder = i
+        r.TextXAlignment = Enum.TextXAlignment.Left
+        r.TextSize = 10
+        r.Font = Enum.Font.Gotham
         r.Activated:Connect(function()
             if allTypesSelected then
                 allTypesSelected = false
@@ -2125,14 +2306,28 @@ end
 local function rebuildPriorityList()
     clearRows()
     for i, n in ipairs(priorityOrder) do
-        local row = Instance.new('Frame')
-        row.Name = 'Priority_' .. i; row.LayoutOrder = i; row.BackgroundColor3 = Color3.fromRGB(65, 55, 43); row.Parent = selectionList
+        local row = Instance.new("Frame")
+        row.Name = "Priority_" .. i
+        row.LayoutOrder = i
+        row.BackgroundColor3 = Color3.fromRGB(65,55,43)
+        row.Parent = selectionList
         addCorner(row, 5)
-        local lbl = Instance.new('TextLabel')
-        lbl.BackgroundTransparency = 1; lbl.Position = UDim2.fromOffset(6, 0); lbl.Size = UDim2.new(1, -80, 1, 0); lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10
-        lbl.TextColor3 = Color3.new(1, 1, 1); lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.Text = string.format('%d. %s', i, n); lbl.Parent = row
-        local up = makeBtn(row, 'Up', '▲', UDim2.fromOffset(32, 26), UDim2.new(1, -68, 0.5, -13), Color3.fromRGB(45, 110, 70), 12)
-        local dn = makeBtn(row, 'Dn', '▼', UDim2.fromOffset(32, 26), UDim2.new(1, -34, 0.5, -13), Color3.fromRGB(130, 85, 40), 12)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Position = UDim2.fromOffset(6, 0)
+        lbl.Size = UDim2.new(1, -80, 1, 0)
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 10
+        lbl.TextColor3 = Color3.new(1,1,1)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Text = string.format("%d. %s", i, n)
+        lbl.Parent = row
+
+        local up = makeBtn(row, "Up", "▲", UDim2.fromOffset(32, 26),
+            UDim2.new(1, -68, 0.5, -13), Color3.fromRGB(45,110,70), 12)
+        local dn = makeBtn(row, "Dn", "▼", UDim2.fromOffset(32, 26),
+            UDim2.new(1, -34, 0.5, -13), Color3.fromRGB(130,85,40), 12)
 
         local function move(delta)
             local ci
@@ -2152,20 +2347,22 @@ local function showTab(tab)
     activeTab = tab
     clearRows()
     updateMenuButtons()
-    if tab == 'FIELDS' then rebuildFieldList()
-    elseif tab == 'TYPES' then rebuildTypeList()
+    if tab == "FIELDS" then rebuildFieldList()
+    elseif tab == "TYPES" then rebuildTypeList()
     else rebuildPriorityList() end
 end
 
-fieldTab.Activated:Connect(function() showTab('FIELDS') end)
-typeTab.Activated:Connect(function() showTab('TYPES') end)
-priorityTab.Activated:Connect(function() showTab('PRIORITY') end)
+fieldTab.Activated:Connect(function() showTab("FIELDS") end)
+typeTab.Activated:Connect(function() showTab("TYPES") end)
+priorityTab.Activated:Connect(function() showTab("PRIORITY") end)
 
 allButton.Activated:Connect(function()
-    if activeTab == 'FIELDS' then
-        allFieldsSelected = true; table.clear(selectedFields); updateFieldRows()
-    elseif activeTab == 'TYPES' then
-        allTypesSelected = true; table.clear(selectedTypes); updateTypeRows()
+    if activeTab == "FIELDS" then
+        allFieldsSelected = true
+        table.clear(selectedFields); updateFieldRows()
+    elseif activeTab == "TYPES" then
+        allTypesSelected = true
+        table.clear(selectedTypes); updateTypeRows()
     end
     saveSettings()
     noSproutSince, previouslyFound, lootGraceActive = os.clock(), false, false
@@ -2181,9 +2378,11 @@ end)
 --==================================================
 local function updateStopButton()
     if autoHoppingEnabled then
-        stopButton.Text = 'STOP'; stopButton.BackgroundColor3 = Color3.fromRGB(160, 55, 55)
+        stopButton.Text = "STOP"
+        stopButton.BackgroundColor3 = Color3.fromRGB(160,55,55)
     else
-        stopButton.Text = 'RESUME'; stopButton.BackgroundColor3 = Color3.fromRGB(35, 125, 65)
+        stopButton.Text = "RESUME"
+        stopButton.BackgroundColor3 = Color3.fromRGB(35,125,65)
     end
 end
 
@@ -2193,7 +2392,8 @@ stopButton.Activated:Connect(function()
     local ok, f = pcall(scan)
     previouslyFound = ok and f or false
     updateStopButton()
-    notify(autoHoppingEnabled and 'Automatic server hopping resumed.' or 'Automatic hopping stopped. ESP remains active.')
+    notify(autoHoppingEnabled and "Automatic server hopping resumed."
+        or "Automatic hopping stopped. ESP remains active.")
 end)
 
 hopButton.Activated:Connect(function() hopToRandomServer(true, false) end)
@@ -2201,21 +2401,23 @@ hopButton.Activated:Connect(function() hopToRandomServer(true, false) end)
 TeleportService.TeleportInitFailed:Connect(function(player, result, err)
     if player == Player then
         hopping, noSproutSince = false, os.clock()
-        notify('Teleport failed: ' .. tostring(err))
+        notify("Teleport failed: " .. tostring(err))
     end
 end)
 
 --==================================================
--- INITIALIZE & HOP LOOP
+-- INITIALIZE (with camera reset)
 --==================================================
 resetCamera()
 loadFieldZones()
-showTab('FIELDS')
+showTab("FIELDS")
 updateStopButton()
+print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded; " .. getCameraDiagnostic())
+notify("Sprout Finder " .. SCRIPT_VERSION .. " loaded. Checking hive ownership...")
 
-print('[Sprout Finder] build ' .. SCRIPT_VERSION .. ' loaded; ' .. getCameraDiagnostic())
-notify('Sprout Finder ' .. SCRIPT_VERSION .. ' loaded. Checking hive ownership...')
-
+--==================================================
+-- HOP LOOP
+--==================================================
 task.spawn(function()
     noSproutSince = os.clock()
     while isCurrentRun() do
@@ -2226,24 +2428,21 @@ task.spawn(function()
                 previouslyFound = found; noSproutSince = os.clock(); lootGraceActive = false
             elseif not autoHoppingEnabled then
                 previouslyFound = found; noSproutSince = os.clock(); lootGraceActive = false
-                timerLabel.Text = 'AUTO HOP: STOPPED'
+                timerLabel.Text = "AUTO HOP: STOPPED"
             else
-                if found then
-                    noSproutSince = os.clock(); lootGraceActive = false
+                if found then noSproutSince = os.clock(); lootGraceActive = false
                 elseif previouslyFound then
                     noSproutSince = os.clock(); lootGraceActive = true
-                    notify('Matching Sprout disappeared! 30 seconds to loot.')
+                    notify("Matching Sprout disappeared! 30 seconds to loot.")
                 end
                 previouslyFound = found
-                if found then
-                    timerLabel.Text = 'SPROUT FOUND - STAYING'
-                elseif hopping then
-                    timerLabel.Text = 'JOINING SERVER...'
+                if found then timerLabel.Text = "SPROUT FOUND - STAYING"
+                elseif hopping then timerLabel.Text = "JOINING SERVER..."
                 else
                     local wt = lootGraceActive and POST_SPROUT_LOOT_TIME or AUTO_HOP_DELAY
                     local el = os.clock() - noSproutSince
                     local rem = math.max(0, math.ceil(wt - el))
-                    timerLabel.Text = (lootGraceActive and 'LOOT TIME: ' or 'NEXT HOP: ') .. rem .. 's'
+                    timerLabel.Text = (lootGraceActive and "LOOT TIME: " or "NEXT HOP: ") .. rem .. "s"
                     if rem <= 0 then
                         local sr = lootGraceActive
                         lootGraceActive = false
@@ -2252,14 +2451,14 @@ task.spawn(function()
                 end
             end
         else
-            timerLabel.Text = 'SCANNER ERROR'
-            warn('[Sprout Finder] Scan error:', found)
+            timerLabel.Text = "SCANNER ERROR"
+            warn("[Sprout Finder] Scan error:", found)
         end
-        movementLabel.Text = 'MOVE: ' .. movementStatus
-        scriptDiagLabel.Text = string.format('run %d/%d active=%s
-target=%s gen=%d',
+        movementLabel.Text = "MOVE: " .. movementStatus
+        scriptDiagLabel.Text = string.format("run %d/%d active=%s\ntarget=%s gen=%d",
             RUN_ID, runEnv.__SproutFinderRun, tostring(isCurrentRun()),
-            currentTarget and getSproutType(currentTarget) or 'none', movementGeneration)
+            currentTarget and getSproutType(currentTarget) or "none",
+            movementGeneration)
         task.wait(REFRESH_RATE)
     end
     movementGeneration += 1
@@ -2269,4 +2468,4 @@ target=%s gen=%d',
     pcall(function() screen:Destroy() end)
 end)
 
-notify('Sprout Finder initialized!')
+notify("Sprout Finder initialized!")
