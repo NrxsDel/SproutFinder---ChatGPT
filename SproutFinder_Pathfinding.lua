@@ -16,6 +16,8 @@
     - Pathfinding-first obstacle avoidance to reachable approach points
     - Ground probing for approach points
     - Jump waypoints, blocked-path detection, stuck recovery and replanning
+    - Unreachable-Sprout give-up timer and blacklist
+    - Agent-width clearance checks and jump waypoint re-triggering
 
     NOT INCLUDED:
     - Sprout attacking/breaking
@@ -80,7 +82,7 @@ local AGENT_MAX_SLOPE = 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 
-local SCRIPT_VERSION = "Fix16"   -- updated pathfinding build; shown in the GUI, console and error lines
+local SCRIPT_VERSION = "Fix17"   -- pathfinding: jump timing, agent clearance, no-path goal exclusion, give-up blacklist
 local SHOW_PATH_VISUAL = true    -- draw the planned route in the world (also toggled by the PATH VIZ button)
 
 -- After a server hop the script stops unless it is re-run. To have it reload
@@ -116,6 +118,20 @@ local pathVizFolder = nil -- folder holding the route visuals
 local movementEnabled = true
 local movementStatus = "Waiting for hive"
 local movementGeneration = 0
+
+-- Unreachable-target blacklist + jump tuning (Fix17)
+local unreachableTargets = {}          -- [sprout] = os.clock() when eligible again
+local TARGET_GIVE_UP_TIME = 45         -- seconds without progress before giving up
+local UNREACHABLE_COOLDOWN = 60        -- seconds to ignore a given-up Sprout
+local JUMP_RETRY_INTERVAL = 0.35
+local JUMP_TRIGGER_DISTANCE = 12
+
+local function isBlacklisted(sprout)
+    local untilTime = unreachableTargets[sprout]
+    if untilTime and os.clock() < untilTime then return true end
+    if untilTime then unreachableTargets[sprout] = nil end
+    return false
+end
 
 local sproutTypes = {
     "Sprout", "Rare Sprout", "Epic Sprout", "Legendary Sprout",
@@ -541,7 +557,7 @@ end
 local function getEligibleSprouts()
     local results = {}
     for _, obj in ipairs(SproutFolder:GetChildren()) do
-        if isSprout(obj) then
+        if isSprout(obj) and not isBlacklisted(obj) then
             local fieldName = getSproutField(obj.Position)
             local typeName = getSproutType(obj)
             if isFieldSelected(fieldName) and isTypeSelected(typeName) then
@@ -642,6 +658,11 @@ local function updateESP(sprout, data)
 end
 
 local function scan()
+    -- prune blacklist entries for destroyed sprouts (Fix17)
+    for sprout in pairs(unreachableTargets) do
+        if not sprout.Parent then unreachableTargets[sprout] = nil end
+    end
+
     local found = false
     for _, obj in ipairs(SproutFolder:GetChildren()) do
         if isSprout(obj) then
@@ -649,7 +670,9 @@ local function scan()
             local typeName = getSproutType(obj)
             local matches = isFieldSelected(fieldName) and isTypeSelected(typeName)
             if matches then
-                found = true
+                -- a blacklisted (unreachable) Sprout no longer counts as "found",
+                -- so the hop timer can finally run (Fix17)
+                if not isBlacklisted(obj) then found = true end
                 if not Tracked[obj] then createESP(obj, fieldName, typeName) end
                 local data = Tracked[obj]
                 if data then
@@ -930,7 +953,7 @@ local referenceY = target.Position.Y
                 table.concat(parts, ", ")
             ))
         end
-        return nil, nil, reason
+        return nil, nil, reason, grounded   -- 4th return: goals the caller may blacklist
     end
 
     local best, bestWaypoints, bestCost, bestGoal = nil, nil, math.huge, nil
@@ -1077,8 +1100,8 @@ for index = 0, 7 do
     table.insert(NUDGE_DIRECTIONS, Vector3.new(math.cos(angle), 0, math.sin(angle)))
 end
 
--- Is a straight walk between two path points safe? Checks knee and head height
--- on the centre line and both sides of the agent, plus continuous ground.
+-- Is a straight walk between two path points safe? Checks knee/chest/head height
+-- across the full agent width, plus continuous ground. (Fix17: was ±1.5 / 3.5)
 local function segmentClear(a, b, params, groundTolerance)
     groundTolerance = groundTolerance or 2.5
     local flat = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
@@ -1088,9 +1111,10 @@ local function segmentClear(a, b, params, groundTolerance)
     local direction = flat / length
     local side = Vector3.new(-direction.Z, 0, direction.X)
     local delta = b - a
+    local halfWidth = AGENT_RADIUS + 0.25
 
-    for _, lateral in ipairs({-1.5, 0, 1.5}) do
-        for _, height in ipairs({1.2, 3.5}) do
+    for _, lateral in ipairs({-halfWidth, 0, halfWidth}) do
+        for _, height in ipairs({1.2, 2.6, math.max(1.2, AGENT_HEIGHT - 0.5)}) do
             local offset = side * lateral + Vector3.new(0, height, 0)
             if workspace:Raycast(a + offset, delta, params) then
                 return false
@@ -1207,36 +1231,31 @@ end
 -- Walk a route without stopping at each waypoint:
 --  * MoveTo is re-issued every frame, and a waypoint counts as reached when
 --    you are within a speed-scaled radius OR have already gone past it;
+--  * jump waypoints fire when grounded and close, and retry until reached;
 --  * low obstacles that the navmesh ignores are hopped over;
 --  * stalls escalate: jump, then sidestep + jump, then give up (replan).
 --    (Path.Blocked is deliberately NOT used: it is widely reported as
 --    unreliable and misfires on jumps and drops.)
--- It also hands control back when a clear straight line to the Sprout
--- appears ("Straight" / "Near").
--- state: {index, isStraight?, verify?(position)->bool, noStraightUntil?}
--- Returns true, "Reached" | "Near" | "Straight" | "End"   or   false, reason
+-- Returns true, "End"   or   false, reason
 local function followRoute(humanoid, root, route, generation, target, state)
     local params = makeRayParams(target)
     local index = 2
     local lastPosition, lastProgress = root.Position, os.clock()
     local stuckTier, sideSign = 0, 1
     local lastHopCheck = 0
+    local lastJumpAt = 0
+
+    if #route < 2 then return true, "End" end
 
     local function aim(newIndex)
         index = newIndex
         state.index = newIndex
-        local waypoint = route[newIndex]
-        if waypoint and waypoint.Action == Enum.PathWaypointAction.Jump then
-            humanoid.Jump = true
-            pcall(function()
-                humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-            end)
-        end
     end
     aim(2)
 
     while index <= #route do
         if generation ~= movementGeneration then return false, "Cancelled" end
+        if not isCurrentRun() then return false, "Cancelled" end
         if not root.Parent or humanoid.Health <= 0 then return false, "Character unavailable" end
         if not targetIsValid(target) then return false, "Target lost" end
 
@@ -1245,6 +1264,11 @@ local function followRoute(humanoid, root, route, generation, target, state)
         local waypoint = route[index]
         local speed = math.max(humanoid.WalkSpeed, 8)
         local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
+        if index == #route then
+            -- clamp the final waypoint's tolerance so we don't stop short of
+            -- an approach point that's already 8 studs from the Sprout (Fix17)
+            reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE * 0.4))
+        end
         local waypointFlat = flatDistance(position, waypoint.Position)
         local heightTolerance = index == #route and 5 or 8
         local reached = waypointFlat <= reach and
@@ -1273,6 +1297,16 @@ local function followRoute(humanoid, root, route, generation, target, state)
             aim(index + 1)
         else
             humanoid:MoveTo(waypoint.Position)
+
+            -- jump waypoints: trigger when close + grounded, retry until reached
+            if waypoint.Action == Enum.PathWaypointAction.Jump then
+                if humanoid.FloorMaterial ~= Enum.Material.Air
+                    and waypointFlat <= JUMP_TRIGGER_DISTANCE
+                    and now - lastJumpAt >= JUMP_RETRY_INTERVAL then
+                    lastJumpAt = now
+                    humanoid.Jump = true
+                end
+            end
 
             -- hop over low obstacles (knee-height blocked, head-height clear)
             if now - lastHopCheck >= 0.15 and humanoid.FloorMaterial ~= Enum.Material.Air then
@@ -1343,8 +1377,10 @@ local function startMovingTo(target)
         local ok, err = xpcall(function()
             local failedGoals = {}        -- approach points that got us stuck
             local stuckStreak = 0         -- consecutive stuck routes
+            local bestDistance = math.huge
+            local lastProgressAt = os.clock()
 
-            while generation == movementGeneration do
+            while generation == movementGeneration and isCurrentRun() do
                 if not updateHiveOwnership() then
                     movementStatus = "Waiting for hive"
                     break
@@ -1361,10 +1397,25 @@ local function startMovingTo(target)
                     break
                 end
 
+                -- give-up timer: blacklist the Sprout if we haven't gotten
+                -- meaningfully closer for a while (Fix17)
+                local dist = flatDistance(root.Position, target.Position)
+                if dist < bestDistance - 5 then
+                    bestDistance = dist
+                    lastProgressAt = os.clock()
+                end
+                if os.clock() - lastProgressAt > TARGET_GIVE_UP_TIME then
+                    unreachableTargets[target] = os.clock() + UNREACHABLE_COOLDOWN
+                    movementStatus = "Target unreachable; blacklisted"
+                    notify("Giving up on unreachable Sprout for " .. UNREACHABLE_COOLDOWN .. "s")
+                    break
+                end
+
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local targetPositionAtPlan = target.Position
-                local path, waypoints, pathError, goal = findApproachPath(root, target, failedGoals)
+                local path, waypoints, pathError, goal, tried =
+                    findApproachPath(root, target, failedGoals)
                 if generation ~= movementGeneration then break end
                 if not targetIsValid(target) then
                     movementStatus = "Target lost"
@@ -1372,10 +1423,14 @@ local function startMovingTo(target)
                 end
 
                 if not path then
-                    movementStatus = "No route (" .. tostring(pathError) .. "); retrying pathfinding"
-                    -- If every previously failed approach was excluded, start a
-                    -- fresh search cycle so temporary navmesh failures can recover.
-                    table.clear(failedGoals)
+                    movementStatus = "No route (" .. tostring(pathError) .. "); retrying"
+                    -- exclude every approach point we just probed, so a
+                    -- pathfinding-level failure doesn't re-try the same goal
+                    -- forever (Fix17: was table.clear(failedGoals))
+                    for _, g in ipairs(tried or {}) do
+                        table.insert(failedGoals, g)
+                    end
+                    while #failedGoals > 6 do table.remove(failedGoals, 1) end
                     task.wait(PATH_RETRY_DELAY)
                 else
                     local route = nudgeRoute(smoothWaypoints(waypoints, rayParams), rayParams)
@@ -1389,19 +1444,26 @@ local function startMovingTo(target)
                     if generation ~= movementGeneration then break end
 
                     if followed and reason == "End" and goal then
-                        if (target.Position - targetPositionAtPlan).Magnitude <= TARGET_REPATH_DISTANCE then
+                        local moved = (target.Position - targetPositionAtPlan).Magnitude
+                        local near = flatDistance(root.Position, target.Position)
+                        if moved > TARGET_REPATH_DISTANCE then
+                            movementStatus = "Target moved; replanning"
+                        elseif near <= TARGET_REACHED_DISTANCE then
                             humanoid:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
+                        else
+                            movementStatus = "Approach incomplete; replanning"
+                            table.insert(failedGoals, goal)
+                            while #failedGoals > 6 do table.remove(failedGoals, 1) end
                         end
-                        movementStatus = "Target moved; replanning"
                     elseif not followed then
                         movementStatus = "Replanning: " .. tostring(reason)
                         if reason == "Stuck at waypoint" then
                             stuckStreak += 1
                             if goal then
                                 table.insert(failedGoals, goal)
-                                if #failedGoals > 6 then table.remove(failedGoals, 1) end
+                                while #failedGoals > 6 do table.remove(failedGoals, 1) end
                             end
                             if stuckStreak >= 2 then
                                 stuckStreak = 0
