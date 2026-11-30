@@ -3,9 +3,9 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
-    Fix20: compact collapsible mobile HUD, reworked menu,
-           camera reset at init, camera state in DIAGNOSE,
-           unreachable-sprout system removed.
+    Fix21: multi-reference ground probe, flower-top deprioritisation,
+           tiny-agent fallback, multi-distance chunking, lifted start.
+           (Fix20 HUD, camera reset, and blacklist removal preserved.)
 ]]
 
 --==================================================
@@ -73,7 +73,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix20"
+local SCRIPT_VERSION = "Fix21"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -428,7 +428,7 @@ local function resetCharacter()
 end
 
 --==================================================
--- CAMERA MANAGEMENT (Fix20)
+-- CAMERA MANAGEMENT
 --==================================================
 local function resetCamera()
     pcall(function()
@@ -631,7 +631,12 @@ local STRICT_AGENT = {
 }
 local RELAXED_AGENT = {
     AgentRadius=1, AgentHeight=3, AgentCanJump=true,
-    AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=10
+    AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=6
+}
+-- Fix21: squeeze-through agent for dense flower beds
+local TINY_AGENT = {
+    AgentRadius=0.5, AgentHeight=2, AgentCanJump=true,
+    AgentJumpHeight=14, AgentMaxSlope=85, WaypointSpacing=4
 }
 local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
@@ -647,17 +652,30 @@ local function makeRayParams(target)
     rp.IgnoreWater = true; rp.RespectCanCollide = true
     return rp
 end
-local function projectToGround(pos, target, char, refY, params)
+-- Fix21: accepts a LIST of reference Ys and prefers the hit closest to root
+-- level. Fixes floating sprouts (Moon/Supreme) where the ground is >30 studs
+-- below the sprout's Y, and avoids returning flower tops when the sprout
+-- sits on a collidable flower head.
+local function projectToGround(pos, target, char, refYs, params)
     params = params or makeRayParams(target)
-    local origin = Vector3.new(pos.X, refY + 20, pos.Z)
-    local r = workspace:Raycast(origin, Vector3.new(0, -120, 0), params)
-    if not r then return nil end
-    if math.abs(r.Position.Y - refY) > 30 then return nil end
+    if type(refYs) == "number" then refYs = {refYs} end
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not root or not hum then return nil end
     local rh = hum.HipHeight + root.Size.Y / 2
-    return r.Position + Vector3.new(0, rh + 0.15, 0)
+    local best, bestScore
+    for _, refY in ipairs(refYs) do
+        local origin = Vector3.new(pos.X, refY + 20, pos.Z)
+        local r = workspace:Raycast(origin, Vector3.new(0, -120, 0), params)
+        if r and math.abs(r.Position.Y - refY) <= 30 then
+            local score = math.abs(r.Position.Y - root.Position.Y)
+            if not best or score < bestScore then
+                best = r.Position + Vector3.new(0, rh + 0.15, 0)
+                bestScore = score
+            end
+        end
+    end
+    return best
 end
 local function getApproachPositions(tpos, rpos)
     local c = {tpos}
@@ -687,6 +705,9 @@ local function pathLength(w)
     for i = 2, #w do l += (w[i].Position - w[i-1].Position).Magnitude end
     return l
 end
+-- Fix21: collect grounded candidates from both reference Ys, sort by distance
+-- to root floor (so flower-top and floating-sprout candidates go last), then
+-- try strict -> thin -> tiny -> chunk -> alt-start -> probe.
 local function findApproachPath(root, target, failedGoals)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
@@ -699,7 +720,7 @@ local function findApproachPath(root, target, failedGoals)
     local startedAt = os.clock()
     local function overBudget() return os.clock() - startedAt > PATH_BUDGET_SECONDS end
     local params = makeRayParams(target)
-    local refY = target.Position.Y
+    local refYs = {math.min(target.Position.Y, root.Position.Y), target.Position.Y}
     local candidates = getApproachPositions(target.Position, root.Position)
     local tally, grounded = {}, {}
     local function record(l) tally[l] = (tally[l] or 0) + 1 end
@@ -715,30 +736,41 @@ local function findApproachPath(root, target, failedGoals)
         end
         return nil, nil, reason, grounded
     end
-    local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
+
+    -- Collect all grounded candidates, ordered by closeness to root floor.
     for i = 1, #candidates do
         if #grounded >= MAX_PATH_ATTEMPTS then break end
-        local g = projectToGround(candidates[i], target, char, refY, params)
+        local g = projectToGround(candidates[i], target, char, refYs, params)
         if g then
             local skip = false
             for _, bad in ipairs(failedGoals or {}) do
                 if flatDistance(g, bad) < 6 then skip = true; break end
             end
-            if not skip then
-                table.insert(grounded, g)
-                if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-                local p, err = computePath(root.Position, g, STRICT_AGENT)
-                if p then
-                    local w = p:GetWaypoints()
-                    local c = pathLength(w); succ += 1
-                    if c < bcost then best, bwp, bcost, bgoal = p, w, c, g end
-                    if succ >= BEST_OF_PATHS then break end
-                else record("strict:" .. tostring(err)) end
-            end
+            if not skip then table.insert(grounded, g) end
+        end
+    end
+    table.sort(grounded, function(a, b)
+        return math.abs(a.Y - root.Position.Y) < math.abs(b.Y - root.Position.Y)
+    end)
+
+    local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
+
+    -- Pass 1: strict agent -- all attempts (no budget check inside)
+    for i = 1, #grounded do
+        if succ >= BEST_OF_PATHS then break end
+        if not targetIsValid(target) then return nil, nil, "Target disappeared" end
+        local p, err = computePath(root.Position, grounded[i], STRICT_AGENT)
+        if p then
+            local w = p:GetWaypoints(); local c = pathLength(w); succ += 1
+            if c < bcost then best, bwp, bcost, bgoal = p, w, c, grounded[i] end
+        else
+            record("strict:" .. tostring(err))
         end
     end
     if best then return best, bwp, nil, bgoal end
     if overBudget() then return failure("Timeout") end
+
+    -- Pass 2: thin agent
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
         if overBudget() then return failure("Timeout") end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
@@ -746,32 +778,58 @@ local function findApproachPath(root, target, failedGoals)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
         record("thin:" .. tostring(err))
     end
-    local passes = {{"strict", STRICT_AGENT}, {"thin", RELAXED_AGENT}}
+
+    -- Pass 2b: tiny agent (Fix21)
+    for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
+        if overBudget() then return failure("Timeout") end
+        if not targetIsValid(target) then return nil, nil, "Target disappeared" end
+        local p, err = computePath(root.Position, grounded[i], TINY_AGENT)
+        if p then return p, p:GetWaypoints(), nil, grounded[i] end
+        record("tiny:" .. tostring(err))
+    end
+
+    local passes = {
+        {"strict", STRICT_AGENT},
+        {"thin", RELAXED_AGENT},
+        {"tiny", TINY_AGENT},
+    }
+
+    -- Pass 3: multi-distance chunking toward the sprout (Fix21)
     local off = target.Position - root.Position
     local flat = Vector3.new(off.X, 0, off.Z)
-    if flat.Magnitude > CHUNK_DISTANCE + 10 then
-        local sp = root.Position + flat.Unit * CHUNK_DISTANCE
-        local sg = projectToGround(sp, target, char, root.Position.Y, params)
+    for _, chunkDist in ipairs({20, 35, 50}) do
+        if flat.Magnitude <= chunkDist then break end
+        if overBudget() then return failure("Timeout") end
+        local sp = root.Position + flat.Unit * chunkDist
+        local sg = projectToGround(sp, target, char, refYs, params)
         if sg then
             for _, pass in ipairs(passes) do
                 if overBudget() then return failure("Timeout") end
                 local p, err = computePath(root.Position, sg, pass[2])
                 if p then return p, p:GetWaypoints(), nil, nil end
-                record("chunk-" .. pass[1] .. ":" .. tostring(err))
+                record(string.format("chunk%d-%s:%s", chunkDist, pass[1], tostring(err)))
             end
-        else record("chunk:NoGround") end
+        else
+            record("chunk" .. chunkDist .. ":NoGround")
+        end
     end
+
+    -- Pass 4: alternate start heights (added "lifted" for clipped starts)
     local feet = Vector3.new(0, 2.5, 0)
-    local starts = {{"root", root.Position}, {"feet", root.Position - feet}}
+    local starts = {
+        {"root", root.Position},
+        {"feet", root.Position - feet},
+        {"lifted", root.Position + Vector3.new(0, 3, 0)},
+    }
     local goals = {}
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
-        table.insert(goals, {"ground" .. i, grounded[i]})
+        table.insert(goals, {"g" .. i, grounded[i]})
     end
     for _, s in ipairs(starts) do
         for _, g in ipairs(goals) do
             if overBudget() then return failure("Timeout") end
             if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-            local p, err = computePath(s[2], g[2], RELAXED_AGENT)
+            local p, err = computePath(s[2], g[2], TINY_AGENT)
             if p then
                 if DEBUG_PATHING then print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1]) end
                 return p, p:GetWaypoints(), nil, g[2]
@@ -779,11 +837,13 @@ local function findApproachPath(root, target, failedGoals)
             record("alt-" .. s[1] .. "/" .. g[1] .. ":" .. tostring(err))
         end
     end
+
+    -- Pass 5: 12-stud probe hop
     local pr = "skipped"
     if flat.Magnitude > TARGET_REACHED_DISTANCE and not overBudget() then
-        local pg = projectToGround(root.Position + flat.Unit * 12, target, char, root.Position.Y, params)
+        local pg = projectToGround(root.Position + flat.Unit * 12, target, char, refYs, params)
         if pg then
-            local p, err = computePath(root.Position, pg, RELAXED_AGENT)
+            local p, err = computePath(root.Position, pg, TINY_AGENT)
             if p then
                 if DEBUG_PATHING then print("[Sprout Path] using 12-stud hop route") end
                 return p, p:GetWaypoints(), nil, nil
@@ -792,7 +852,7 @@ local function findApproachPath(root, target, failedGoals)
         else pr = "NoGround" end
     end
     record("probe12:" .. pr)
-    if #grounded == 0 then record("NoGround(all candidates)") end
+    if #grounded == 0 then record("NoGround(all)") end
     return failure((#grounded == 0) and "NoGround" or "NoPath")
 end
 
@@ -995,6 +1055,7 @@ local function runDiagnosis()
             movementStatus, tostring(hum.FloorMaterial)))
         local params = makeRayParams(tgt)
         local refY = tgt.Position.Y
+        local refYs = {math.min(tgt.Position.Y, root.Position.Y), tgt.Position.Y}
         for _, r in ipairs({2, 4, 8}) do
             local hit, total = 0, 0
             local mny, mxy = math.huge, -math.huge
@@ -1032,15 +1093,17 @@ local function runDiagnosis()
         end
         tryPath("center strict", tgt.Position, STRICT_AGENT)
         tryPath("center thin  ", tgt.Position, RELAXED_AGENT)
+        tryPath("center tiny  ", tgt.Position, TINY_AGENT)
         local cands = getApproachPositions(tgt.Position, root.Position)
         local tried = 0
         for i, cand in ipairs(cands) do
             if tried >= 3 then break end
-            local g = projectToGround(cand, tgt, getCharacter(), refY, params)
+            local g = projectToGround(cand, tgt, getCharacter(), refYs, params)
             if g then
                 tried += 1
                 tryPath(string.format("cand%d strict", i), g, STRICT_AGENT)
                 tryPath(string.format("cand%d thin  ", i), g, RELAXED_AGENT)
+                tryPath(string.format("cand%d tiny  ", i), g, TINY_AGENT)
             end
         end
         sflog("INFO", "=== END DIAGNOSE ===")
