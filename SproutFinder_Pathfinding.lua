@@ -80,7 +80,7 @@ local AGENT_MAX_SLOPE = 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 
-local SCRIPT_VERSION = "Fix15"   -- updated pathfinding build; shown in the GUI, console and error lines
+local SCRIPT_VERSION = "Fix16"   -- updated pathfinding build; shown in the GUI, console and error lines
 local SHOW_PATH_VISUAL = true    -- draw the planned route in the world (also toggled by the PATH VIZ button)
 
 -- After a server hop the script stops unless it is re-run. To have it reload
@@ -1246,8 +1246,9 @@ local function followRoute(humanoid, root, route, generation, target, state)
         local speed = math.max(humanoid.WalkSpeed, 8)
         local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
         local waypointFlat = flatDistance(position, waypoint.Position)
+        local heightTolerance = index == #route and 5 or 8
         local reached = waypointFlat <= reach and
-            math.abs(position.Y - waypoint.Position.Y) <= 4
+            math.abs(position.Y - waypoint.Position.Y) <= heightTolerance
 
         if not reached then
             -- already gone past it along the segment? (fast movement / corner cutting)
@@ -1260,7 +1261,7 @@ local function followRoute(humanoid, root, route, generation, target, state)
                 local along = Vector3.new(position.X - previous.X, 0, position.Z - previous.Z)
                     :Dot(segment / segmentLength)
                 reached = along >= segmentLength and waypointFlat <= reach + 1.5 and
-                    math.abs(position.Y - waypoint.Position.Y) <= 4
+                    math.abs(position.Y - waypoint.Position.Y) <= heightTolerance
             end
         end
 
