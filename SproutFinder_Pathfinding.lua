@@ -3,6 +3,13 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix30: (1) with StreamingEnabled the client asks the engine to stream the
+           area around a far destination (and around each chained hop) before
+           planning, because client paths only see streamed-in geometry;
+           (2) walking agents get a Water cost so dry routes are preferred;
+           (3) a path request now WAITS for the one in-flight compute instead of
+           failing "ComputeBusy" (a single slow long-range compute used to make
+           every other attempt fail for up to 5 s).
     Fix29: adds a wall-clock ComputeAsync timeout, single-flight path requests,
            mapped Blocked events for chained routes, verified jump landings,
            3D target movement checks, and the configured retry delay.
@@ -99,7 +106,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix29"
+local SCRIPT_VERSION = "Fix30"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -671,15 +678,18 @@ local function targetIsValid(t) return t ~= nil and t.Parent == SproutFolder and
 --==================================================
 -- PATHFINDING
 --==================================================
-local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 0.6, 5.0
+local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 0.8, 5.0
+local COMPUTE_BUSY_WAIT = 2.0 -- how long a new request waits for the one already running
 local STRICT_AGENT = {
     AgentRadius=AGENT_RADIUS, AgentHeight=AGENT_HEIGHT,
     AgentCanJump=AGENT_CAN_JUMP, AgentJumpHeight=AGENT_JUMP_HEIGHT,
-    AgentMaxSlope=AGENT_MAX_SLOPE, WaypointSpacing=10
+    AgentMaxSlope=AGENT_MAX_SLOPE, WaypointSpacing=10,
+    Costs={Water=20}
 }
 local RELAXED_AGENT = {
     AgentRadius=1, AgentHeight=3, AgentCanJump=true,
-    AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=6
+    AgentJumpHeight=12, AgentMaxSlope=70, WaypointSpacing=6,
+    Costs={Water=20}
 }
 local TINY_AGENT = {
     AgentRadius=0.5, AgentHeight=2, AgentCanJump=true,
@@ -689,7 +699,8 @@ local TINY_AGENT = {
 -- from walls and tight gaps.
 local WIDE_AGENT = {
     AgentRadius=3.5, AgentHeight=6, AgentCanJump=true,
-    AgentJumpHeight=8, AgentMaxSlope=45, WaypointSpacing=8
+    AgentJumpHeight=8, AgentMaxSlope=45, WaypointSpacing=8,
+    Costs={Water=20}
 }
 local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
@@ -868,12 +879,18 @@ end
 local activePathCompute = nil
 local function computePath(s, g, settings)
     if activePathCompute then
-        if os.clock() - activePathCompute.startedAt < PATH_BUDGET_SECONDS then
-            return nil, "ComputeBusy"
+        local busy = activePathCompute
+        -- Wait for the running request to finish (its result is discarded, but
+        -- the engine is free again) rather than failing every attempt at once.
+        local waitUntil = os.clock() + COMPUTE_BUSY_WAIT
+        while not busy.finished and os.clock() < waitUntil do task.wait(0.02) end
+        if activePathCompute == busy and not busy.finished then
+            if os.clock() - busy.startedAt < PATH_BUDGET_SECONDS then
+                return nil, "ComputeBusy"
+            end
+            activePathCompute = nil
+            pcall(function() if busy.thread and task.cancel then task.cancel(busy.thread) end end)
         end
-        local stale = activePathCompute
-        activePathCompute = nil
-        pcall(function() if stale.thread and task.cancel then task.cancel(stale.thread) end end)
     end
     local created, p = pcall(createPath, settings)
     if not created or not p then return nil, "ComputeError" end
@@ -1001,6 +1018,13 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
             break
         end
 
+        if workspace.StreamingEnabled then
+            pcall(function()
+                Player:RequestStreamAroundAsync(
+                    current + remaining.Unit * CHAIN_HOP_DISTANCES[1], 1)
+            end)
+        end
+
         local step, stepWaypoints = nil, nil
         for _, hopDist in ipairs(CHAIN_HOP_DISTANCES) do
             if hopDist < dist then
@@ -1043,6 +1067,15 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
         task.wait(0.05); waited += 0.05
     end
     if not root.Parent then return nil, nil, "Character unavailable" end
+
+    -- Docs: client-side paths can fail when the destination area isn't streamed in.
+    -- Ask the engine to stream it (short timeout so planning is never held up long).
+    if workspace.StreamingEnabled and
+        flatDistance(root.Position, target.Position) > 80 then
+        pcall(function()
+            Player:RequestStreamAroundAsync(target.Position, 1.5)
+        end)
+    end
 
     local primary = primaryAgent or STRICT_AGENT
     local startedAt = os.clock()
@@ -2727,7 +2760,7 @@ resetCamera()
 loadFieldZones()
 showTab("FIELDS")
 updateStopButton()
-print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded; " .. getCameraDiagnostic())
+print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded; streaming=" .. tostring(workspace.StreamingEnabled) .. "; " .. getCameraDiagnostic())
 notify("Sprout Finder " .. SCRIPT_VERSION .. " loaded. Checking hive ownership...")
 
 --==================================================
