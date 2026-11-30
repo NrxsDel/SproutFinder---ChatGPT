@@ -2,21 +2,6 @@
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
-
-    Fix25: long routes. If a long direct path fails (Roblox often returns
-           NoPath past a certain distance), short hops are now CHAINED into
-           one long route before moving, instead of walking one short hop and
-           replanning. Every plan logs a [Route] line (kind, waypoints, length).
-    Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
-           replanning after repeated stalls, and a [Stuck] log line that names
-           the object blocking the character (so we can see what it is).
-    Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
-           short, the next-best side is tried; failed-goal list can no longer
-           lock out every approach point; elevated-sprout field route runs
-           earlier; log panel trims old lines.
-    Fix22: field-route fallback with last-mile direct approach for elevated
-           sprouts, fixed failed-goal exclusion return (was always nil),
-           vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
 ]]
 
 --==================================================
