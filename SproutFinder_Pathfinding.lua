@@ -2,6 +2,24 @@
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
+
+    Fix26: Infinite Yield lessons: when no route exists, walk toward the
+           Sprout with obstacle steering (IY falls back to a plain MoveTo)
+           instead of idling; stand up first if seated.
+    Fix25: long routes. If a long direct path fails (Roblox often returns
+           NoPath past a certain distance), short hops are now CHAINED into
+           one long route before moving, instead of walking one short hop and
+           replanning. Every plan logs a [Route] line (kind, waypoints, length).
+    Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
+           replanning after repeated stalls, and a [Stuck] log line that names
+           the object blocking the character (so we can see what it is).
+    Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
+           short, the next-best side is tried; failed-goal list can no longer
+           lock out every approach point; elevated-sprout field route runs
+           earlier; log panel trims old lines.
+    Fix22: field-route fallback with last-mile direct approach for elevated
+           sprouts, fixed failed-goal exclusion return (was always nil),
+           vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
 ]]
 
 --==================================================
@@ -69,7 +87,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix25"
+local SCRIPT_VERSION = "Fix26"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -1594,6 +1612,10 @@ local function startMovingTo(target)
                 if not updateHiveOwnership() then movementStatus = "Waiting for hive"; break end
                 local hum, root = getHumanoid(), getRoot()
                 if not hum or not root or hum.Health <= 0 then movementStatus = "Waiting for character"; break end
+                if hum.SeatPart then
+                    hum.Sit = false
+                    task.wait(0.1)
+                end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
 
                 local rayParams = makeRayParams(target)
@@ -1613,8 +1635,17 @@ local function startMovingTo(target)
                             break
                         end
                     end
+                    -- Infinite Yield's pathfind-follow falls back to a plain MoveTo toward
+                    -- the target when ComputeAsync gives no path, then plans again. Do the
+                    -- same, but with obstacle steering, so NoPath never leaves us standing still.
+                    movementStatus = "No route (" .. tostring(perr) .. "); walking toward Sprout"
+                    if steerToward(hum, root, target.Position, gen, target, 4) then
+                        movementStatus = "Reached target"
+                        break
+                    end
+                    if gen ~= movementGeneration then break end
                     for _, g in ipairs(tried or {}) do rememberFailed(g) end
-                    task.wait(PATH_RETRY_DELAY)
+                    task.wait(0.25)
                 else
                     local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
                     drawRoute(route, VIZ_PATH)
