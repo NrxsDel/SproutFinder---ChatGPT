@@ -3,6 +3,10 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
+           short, the next-best side is tried; failed-goal list can no longer
+           lock out every approach point; elevated-sprout field route runs
+           earlier; log panel trims old lines.
     Fix22: field-route fallback with last-mile direct approach for elevated
            sprouts, fixed failed-goal exclusion return (was always nil),
            vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
@@ -73,7 +77,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix22"
+local SCRIPT_VERSION = "Fix23"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -815,8 +819,46 @@ local function pathLength(w)
     return l
 end
 
--- Fix22: added field-route pass (4b), fixed failed-goal exclusion return
--- (5th value was always nil, so `tried` never reached the caller).
+local CARDINAL_DIRS = {
+    {name = "N", v = Vector3.new(0, 0, -1)},
+    {name = "S", v = Vector3.new(0, 0, 1)},
+    {name = "E", v = Vector3.new(1, 0, 0)},
+    {name = "W", v = Vector3.new(-1, 0, 0)},
+}
+local CARDINAL_RADIUS = 6          -- studs from the Sprout
+local CARDINAL_SUCCESS_LIMIT = 2   -- compare this many valid routes
+local CARD_PROBES = {}
+for i = 0, 7 do
+    local a = i * math.pi / 4
+    table.insert(CARD_PROBES, Vector3.new(math.cos(a), 0, math.sin(a)))
+end
+
+-- Lower is better. Estimates how much trouble this side will give you.
+local function scoreApproachPoint(ground, sproutPos, params)
+    local score = 0
+
+    -- 1) Is the last stretch from this point to the Sprout blocked?
+    local toSprout = Vector3.new(sproutPos.X - ground.X, 0, sproutPos.Z - ground.Z)
+    local len = toSprout.Magnitude
+    if len > 0.5 then
+        local dir = toSprout / len
+        for _, h in ipairs({-1.5, 0.5, 2.0}) do
+            if workspace:Raycast(ground + Vector3.new(0, h, 0), dir * len, params) then
+                score += 8
+            end
+        end
+    end
+
+    -- 2) Is the point crowded by steep surfaces (walls, trunks)?
+    for _, d in ipairs(CARD_PROBES) do
+        local hit = workspace:Raycast(ground, d * 3, params)
+        if hit and math.abs(hit.Normal.Y) < 0.5 then
+            score += 2
+        end
+    end
+    return score
+end
+
 local function findApproachPath(root, target, failedGoals)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
@@ -826,11 +868,13 @@ local function findApproachPath(root, target, failedGoals)
         task.wait(0.05); waited += 0.05
     end
     if not root.Parent then return nil, nil, "Character unavailable" end
+
     local startedAt = os.clock()
     local function overBudget() return os.clock() - startedAt > PATH_BUDGET_SECONDS end
     local params = makeRayParams(target)
     local refYs = {math.min(target.Position.Y, root.Position.Y), target.Position.Y}
     local candidates = getApproachPositions(target.Position, root.Position)
+
     local tally, grounded = {}, {}
     local function record(l) tally[l] = (tally[l] or 0) + 1 end
     local function failure(reason)
@@ -840,33 +884,95 @@ local function findApproachPath(root, target, failedGoals)
             warn(string.format(
                 "[Sprout Path " .. SCRIPT_VERSION .. "] FAILED (%s) | root=%s target=%s dist=%.0f streaming=%s grounded=%d | %s",
                 tostring(reason), tostring(root.Position), tostring(target.Position),
-                (target.Position-root.Position).Magnitude,
+                (target.Position - root.Position).Magnitude,
                 tostring(workspace.StreamingEnabled), #grounded, table.concat(parts, ", ")))
         end
-        -- Fix22: 5th return is the failed-goal list (previously always nil)
         return nil, nil, reason, nil, grounded
     end
 
-    for i = 1, #candidates do
-        if #grounded >= MAX_PATH_ATTEMPTS then break end
-        local g = projectToGround(candidates[i], target, char, refYs, params)
-        if g then
-            local skip = false
-            for _, bad in ipairs(failedGoals or {}) do
-                if flatDistance(g, bad) < 6 then skip = true; break end
+    local function buildGrounded(skipFailed)
+        local list = {}
+        for i = 1, #candidates do
+            if #list >= MAX_PATH_ATTEMPTS then break end
+            local g = projectToGround(candidates[i], target, char, refYs, params)
+            if g then
+                local skip = false
+                if skipFailed then
+                    for _, bad in ipairs(failedGoals or {}) do
+                        if flatDistance(g, bad) < 6 then skip = true; break end
+                    end
+                end
+                if not skip then table.insert(list, g) end
             end
-            if not skip then table.insert(grounded, g) end
         end
+        return list
+    end
+
+    grounded = buildGrounded(true)
+    -- If failed goals have excluded EVERY approach point, forget them and retry
+    -- (otherwise every later attempt would return "NoGround" forever).
+    if #grounded == 0 and failedGoals and #failedGoals > 0 then
+        table.clear(failedGoals)
+        grounded = buildGrounded(false)
     end
     table.sort(grounded, function(a, b)
         return math.abs(a.Y - root.Position.Y) < math.abs(b.Y - root.Position.Y)
     end)
 
-    local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
+    -- Pass 0: four directions around the Sprout (N, S, E, W), best side first
+    do
+        local sides = {}
+        for _, d in ipairs(CARDINAL_DIRS) do
+            local g = projectToGround(
+                target.Position + d.v * CARDINAL_RADIUS, target, char, refYs, params)
+            if g then
+                local skip = false
+                for _, bad in ipairs(failedGoals or {}) do
+                    if flatDistance(g, bad) < 3 then skip = true; break end
+                end
+                if not skip then
+                    table.insert(sides, {
+                        pos = g, name = d.name,
+                        score = scoreApproachPoint(g, target.Position, params)
+                            + flatDistance(g, root.Position) * 0.05,
+                    })
+                end
+            end
+        end
+        table.sort(sides, function(a, b) return a.score < b.score end)
 
-    -- Pass 1: strict agent
+        local cbest, cwps, ccost, cgoal, cname
+        local successes = 0
+        for _, side in ipairs(sides) do
+            if successes >= CARDINAL_SUCCESS_LIMIT or overBudget() then break end
+            if not targetIsValid(target) then return nil, nil, "Target disappeared" end
+            local p, err = computePath(root.Position, side.pos, STRICT_AGENT)
+            if p then
+                successes += 1
+                local w = p:GetWaypoints()
+                local cost = pathLength(w) + side.score * 2
+                for _, wp in ipairs(w) do
+                    if wp.Action == Enum.PathWaypointAction.Jump then cost += 6 end
+                end
+                if not cbest or cost < ccost then
+                    cbest, cwps, ccost, cgoal, cname = p, w, cost, side.pos, side.name
+                end
+            else
+                record("side" .. side.name .. ":" .. tostring(err))
+            end
+        end
+        if cbest then
+            if DEBUG_PATHING then
+                print("[Sprout Path " .. SCRIPT_VERSION .. "] approach side " .. cname)
+            end
+            return cbest, cwps, nil, cgoal, nil, "cardinal"
+        end
+    end
+
+    -- Pass 1: strict agent over the 8-direction ring candidates
+    local best, bwp, bcost, bgoal, succ = nil, nil, math.huge, nil, 0
     for i = 1, #grounded do
-        if succ >= BEST_OF_PATHS then break end
+        if succ >= BEST_OF_PATHS or overBudget() then break end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
         local p, err = computePath(root.Position, grounded[i], STRICT_AGENT)
         if p then
@@ -878,6 +984,33 @@ local function findApproachPath(root, target, failedGoals)
     end
     if best then return best, bwp, nil, bgoal end
     if overBudget() then return failure("Timeout") end
+
+    local passes = {
+        {"strict", STRICT_AGENT},
+        {"thin", RELAXED_AGENT},
+        {"tiny", TINY_AGENT},
+    }
+
+    -- Pass 1b: field route for elevated Sprouts (moved up from the end)
+    if not overBudget() and isSproutElevated(target, params) then
+        local groundNear = findGroundNearSprout(target, root, params)
+        if groundNear then
+            for _, pass in ipairs(passes) do
+                if overBudget() then break end
+                if not targetIsValid(target) then return nil, nil, "Target disappeared" end
+                local p, err = computePath(root.Position, groundNear, pass[2])
+                if p then
+                    if DEBUG_PATHING then
+                        print("[Sprout Path " .. SCRIPT_VERSION .. "] field route via " .. pass[1])
+                    end
+                    return p, p:GetWaypoints(), nil, groundNear, nil, "field"
+                end
+                record("field-" .. pass[1] .. ":" .. tostring(err))
+            end
+        else
+            record("field:NoGroundNearSprout")
+        end
+    end
 
     -- Pass 2: thin agent
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
@@ -896,12 +1029,6 @@ local function findApproachPath(root, target, failedGoals)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
         record("tiny:" .. tostring(err))
     end
-
-    local passes = {
-        {"strict", STRICT_AGENT},
-        {"thin", RELAXED_AGENT},
-        {"tiny", TINY_AGENT},
-    }
 
     -- Pass 3: multi-distance chunking
     local off = target.Position - root.Position
@@ -940,33 +1067,12 @@ local function findApproachPath(root, target, failedGoals)
             if not targetIsValid(target) then return nil, nil, "Target disappeared" end
             local p, err = computePath(s[2], g[2], TINY_AGENT)
             if p then
-                if DEBUG_PATHING then print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1]) end
+                if DEBUG_PATHING then
+                    print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1])
+                end
                 return p, p:GetWaypoints(), nil, g[2]
             end
             record("alt-" .. s[1] .. "/" .. g[1] .. ":" .. tostring(err))
-        end
-    end
-
-    -- Pass 4b (Fix22): field route -- path to ground-level point near the
-    -- sprout, then direct-approach. Used when the sprout is on a flower top
-    -- or is otherwise elevated above the navmesh.
-    if not overBudget() then
-        local groundNear = findGroundNearSprout(target, root, params)
-        if groundNear then
-            for _, pass in ipairs(passes) do
-                if overBudget() then break end
-                if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-                local p, err = computePath(root.Position, groundNear, pass[2])
-                if p then
-                    if DEBUG_PATHING then
-                        print("[Sprout Path " .. SCRIPT_VERSION .. "] field route via " .. pass[1])
-                    end
-                    return p, p:GetWaypoints(), nil, groundNear, nil, "field"
-                end
-                record("field-" .. pass[1] .. ":" .. tostring(err))
-            end
-        else
-            record("field:NoGroundNearSprout")
         end
     end
 
@@ -981,7 +1087,9 @@ local function findApproachPath(root, target, failedGoals)
                 return p, p:GetWaypoints(), nil, nil
             end
             pr = tostring(err)
-        else pr = "NoGround" end
+        else
+            pr = "NoGround"
+        end
     end
     record("probe12:" .. pr)
     if #grounded == 0 then record("NoGround(all)") end
@@ -1258,12 +1366,18 @@ local function startMovingTo(target)
     currentTarget, movementStatus = target, "Calculating path"
     task.spawn(function()
         local ok, err = xpcall(function()
-            local failedGoals, stuckStreak = {}, 0
+            local failedGoals, stuckStreak, approachFails = {}, 0, 0
+            local function rememberFailed(goal)
+                if goal then table.insert(failedGoals, goal) end
+                while #failedGoals > 8 do table.remove(failedGoals, 1) end
+            end
+
             while gen == movementGeneration and isCurrentRun() do
                 if not updateHiveOwnership() then movementStatus = "Waiting for hive"; break end
                 local hum, root = getHumanoid(), getRoot()
                 if not hum or not root or hum.Health <= 0 then movementStatus = "Waiting for character"; break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
+
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
@@ -1271,9 +1385,9 @@ local function startMovingTo(target)
                     findApproachPath(root, target, failedGoals)
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
+
                 if not path then
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
-                    -- Fix22: last-resort direct approach if sprout is nearby
                     if canDirectApproach(target.Position, root.Position, rayParams) then
                         movementStatus = "Path failed; trying direct approach"
                         if directApproach(target, rayParams, gen) then
@@ -1281,8 +1395,7 @@ local function startMovingTo(target)
                             break
                         end
                     end
-                    for _, g in ipairs(tried or {}) do table.insert(failedGoals, g) end
-                    while #failedGoals > 6 do table.remove(failedGoals, 1) end
+                    for _, g in ipairs(tried or {}) do rememberFailed(g) end
                     task.wait(PATH_RETRY_DELAY)
                 else
                     local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
@@ -1301,42 +1414,48 @@ local function startMovingTo(target)
 
                         if moved > TARGET_REPATH_DISTANCE then
                             movementStatus = "Target moved; replanning"
+                            table.clear(failedGoals)
+                            approachFails = 0
                         elseif atSprout then
                             hum:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
-                        elseif routeType == "field"
-                            or (near <= TARGET_REACHED_DISTANCE and vertical > ELEVATED_THRESHOLD)
+                        elseif routeType == "cardinal" or routeType == "field"
                             or vertical > ELEVATED_THRESHOLD then
-                            -- Fix22: at ground level near the sprout, but sprout
-                            -- is elevated. Use direct approach + jump.
+                            -- Route ended at the approach point: close the last
+                            -- stretch directly (jumping if the Sprout is elevated).
+                            local arrived = false
                             if canDirectApproach(target.Position, root.Position, rayParams) then
-                                movementStatus = "Direct approach (elevated)"
-                                if directApproach(target, rayParams, gen) then
-                                    movementStatus = "Reached target"
-                                    break
-                                end
+                                movementStatus = "Direct approach"
+                                arrived = directApproach(target, rayParams, gen)
                             end
-                            movementStatus = "Approach incomplete; replanning"
-                            if goal then table.insert(failedGoals, goal) end
-                            while #failedGoals > 6 do table.remove(failedGoals, 1) end
+                            if arrived then
+                                movementStatus = "Reached target"
+                                break
+                            end
+                            -- Didn't make it: mark this side failed so the next
+                            -- replan chooses the next-best direction.
+                            approachFails += 1
+                            rememberFailed(goal)
+                            if approachFails >= 4 and near <= TARGET_REACHED_DISTANCE then
+                                hum:MoveTo(root.Position)
+                                movementStatus = "Reached target"
+                                break
+                            end
+                            movementStatus = "Approach incomplete; trying another side"
                         elseif near <= TARGET_REACHED_DISTANCE then
                             hum:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
                         else
                             movementStatus = "Approach incomplete; replanning"
-                            if goal then table.insert(failedGoals, goal) end
-                            while #failedGoals > 6 do table.remove(failedGoals, 1) end
+                            rememberFailed(goal)
                         end
                     elseif not followed then
                         movementStatus = "Replanning: " .. tostring(reason)
                         if reason == "Stuck at waypoint" then
                             stuckStreak += 1
-                            if goal then
-                                table.insert(failedGoals, goal)
-                                while #failedGoals > 6 do table.remove(failedGoals, 1) end
-                            end
+                            rememberFailed(goal) -- avoid this side next time
                             if stuckStreak >= 2 then
                                 stuckStreak = 0
                                 movementStatus = "Blocked; trying another path"
@@ -1702,6 +1821,7 @@ local diagButton = makeBtn(logHeader, "DiagButton", "DIAGNOSE",
     UDim2.fromOffset(110, 22), UDim2.fromOffset(0, 0), Color3.fromRGB(45, 90, 145), 10)
 diagButton.Activated:Connect(runDiagnosis)
 
+local logLabels = {}
 local clearLogButton = makeBtn(logHeader, "ClearLog", "CLEAR",
     UDim2.fromOffset(60, 22), UDim2.fromOffset(116, 0), Color3.fromRGB(90, 55, 55), 10)
 clearLogButton.Activated:Connect(function()
@@ -1710,6 +1830,7 @@ clearLogButton.Activated:Connect(function()
         if ch:IsA("TextLabel") then ch:Destroy() end
     end
     logPanel.CanvasSize = UDim2.new(0, 0, 0, 0)
+    table.clear(logLabels)
 end)
 
 logToggleButton.Activated:Connect(function()
@@ -1735,6 +1856,11 @@ local function appendLogLine(line)
     lbl.Text = line
     lbl.LayoutOrder = logLineCount
     lbl.Parent = logPanel
+    table.insert(logLabels, lbl)
+    while #logLabels > 200 do
+        local old = table.remove(logLabels, 1)
+        if old then old:Destroy() end
+    end
     logPanel.CanvasSize = UDim2.new(0, 0, 0, logLayout.AbsoluteContentSize.Y + 30)
     logPanel.CanvasPosition = Vector2.new(0, math.max(0,
         logLayout.AbsoluteContentSize.Y - logPanel.AbsoluteSize.Y + 40))
