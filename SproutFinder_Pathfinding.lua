@@ -3,6 +3,9 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix29: adds a wall-clock ComputeAsync timeout, single-flight path requests,
+           mapped Blocked events for chained routes, verified jump landings,
+           3D target movement checks, and the configured retry delay.
     Fix28: fixes root-height offsets in chained/field/nudged routes; preserves
            and confirms Jump waypoints before allowing them to be skipped;
            adds safe landing/clearance checks to steering jumps; detects blocked
@@ -96,7 +99,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix28"
+local SCRIPT_VERSION = "Fix29"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -121,9 +124,12 @@ local hiveClaimed, hiveClaiming, currentHive = false, false, nil
 local hiveStatus = "Checking hive ownership..."
 local currentTarget, pathVizFolder = nil, nil
 local movementEnabled, movementStatus, movementGeneration = true, "Waiting for hive", 0
-local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.25, 14
+local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.25, 6
 local JUMP_CONFIRM_TIMEOUT = 0.55
-local JUMP_MAX_HOLD_TIME = 1.8
+local JUMP_MAX_HOLD_TIME = 2.5
+local JUMP_MAX_ATTEMPTS = 3
+local JUMP_LANDING_RADIUS, JUMP_LANDING_VERTICAL = 5, 3.5
+local JUMP_MIN_PROGRESS = 1
 local STEER_JUMP_HEIGHT = 3.5
 -- Fix22: last-mile direct approach + field routing
 local DIRECT_APPROACH_RANGE    = 30    -- max horizontal studs for direct MoveTo
@@ -856,18 +862,53 @@ local function directApproach(sprout, params, gen)
     return false
 end
 
+-- Fix29: Roblox's public Path API does not expose CalculationSecondsTimeout.
+-- Bound how long the follower waits and keep one in-flight engine request.
+-- ComputeAsync cannot be cancelled through the public API; a late result is discarded.
+local activePathCompute = nil
 local function computePath(s, g, settings)
-    local p = createPath(settings)
-    pcall(function() p.CalculationSecondsTimeout = COMPUTE_TIMEOUT end)
-    local ok = pcall(function() p:ComputeAsync(s, g) end)
-    if not ok then return nil, "ComputeError" end
-    if p.Status ~= Enum.PathStatus.Success then
-        return nil, (tostring(p.Status):gsub("Enum%.PathStatus%.", ""))
+    if activePathCompute then
+        if os.clock() - activePathCompute.startedAt < PATH_BUDGET_SECONDS then
+            return nil, "ComputeBusy"
+        end
+        local stale = activePathCompute
+        activePathCompute = nil
+        pcall(function() if stale.thread and task.cancel then task.cancel(stale.thread) end end)
     end
-    local w = p:GetWaypoints()
-    if #w < 2 then return nil, "TooFewWaypoints" end
-    return p, nil
+    local created, p = pcall(createPath, settings)
+    if not created or not p then return nil, "ComputeError" end
+
+    local request = {finished = false, path = nil, err = nil, startedAt = os.clock(), thread = nil}
+    activePathCompute = request
+    local spawned, thread = pcall(function()
+        return task.spawn(function()
+            local ok = pcall(function()
+                p:ComputeAsync(s, g)
+                if p.Status ~= Enum.PathStatus.Success then
+                    request.err = tostring(p.Status):gsub("Enum%.PathStatus%.", "")
+                    return
+                end
+                local w = p:GetWaypoints()
+                if #w < 2 then request.err = "TooFewWaypoints"; return end
+                request.path = p
+            end)
+            if not ok then request.err = "ComputeError" end
+            request.finished = true
+            if activePathCompute == request then activePathCompute = nil end
+        end)
+    end)
+    if not spawned then
+        if activePathCompute == request then activePathCompute = nil end
+        return nil, "ComputeError"
+    end
+    request.thread = thread
+
+    local deadline = os.clock() + COMPUTE_TIMEOUT
+    while not request.finished and os.clock() < deadline do task.wait(0.02) end
+    if not request.finished then return nil, "ComputeTimeout" end
+    return request.path, request.err
 end
+
 local MAX_PATH_ATTEMPTS, RELAXED_ATTEMPTS, CHUNK_DISTANCE, BEST_OF_PATHS = 6, 3, 30, 3
 local function pathLength(w)
     local l = 0
@@ -926,13 +967,19 @@ local CHAIN_FIRST_DISTANCE = 60  -- trips longer than this go to chaining as soo
 
 local function buildChainedRoute(root, target, goalPoint, char, params, overBudget)
     local agents = {STRICT_AGENT, RELAXED_AGENT, TINY_AGENT}
-    local merged = {}
+    local merged, segments = {}, {}
     local current = root.Position
 
-    local function append(waypoints)
+    local function append(path, waypoints)
+        -- Segment-local waypoint 1 is the preceding segment's final waypoint.
+        local offset = #merged == 0 and 0 or #merged - 1
+        table.insert(segments, {path = path, offset = offset})
         for i, wp in ipairs(waypoints) do
             if #merged == 0 or i > 1 then
                 table.insert(merged, {Position = wp.Position, Action = wp.Action})
+            elseif wp.Action == Enum.PathWaypointAction.Jump then
+                -- Preserve a jump action at a shared boundary, too.
+                merged[#merged].Action = Enum.PathWaypointAction.Jump
             end
         end
     end
@@ -942,20 +989,19 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
         local remaining = Vector3.new(goalPoint.X - current.X, 0, goalPoint.Z - current.Z)
         local dist = remaining.Magnitude
 
-        -- last hop: the goal itself is within one hop
         if dist <= CHAIN_HOP_DISTANCES[1] + 5 then
             for _, agent in ipairs(agents) do
                 if overBudget() then break end
                 local p = computePath(current, goalPoint, agent)
                 if p then
-                    append(p:GetWaypoints())
-                    return {waypoints = merged, complete = true}
+                    append(p, p:GetWaypoints())
+                    return {waypoints = merged, segments = segments, complete = true}
                 end
             end
             break
         end
 
-        local step = nil
+        local step, stepWaypoints = nil, nil
         for _, hopDist in ipairs(CHAIN_HOP_DISTANCES) do
             if hopDist < dist then
                 local sub = projectToGround(
@@ -964,7 +1010,13 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
                     for _, agent in ipairs(agents) do
                         if overBudget() then break end
                         local p = computePath(current, sub, agent)
-                        if p then step = p; break end
+                        if p then
+                            local w = p:GetWaypoints()
+                            if flatDistance(current, w[#w].Position) >= 1 then
+                                step, stepWaypoints = p, w
+                                break
+                            end
+                        end
                     end
                 end
             end
@@ -972,13 +1024,12 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
         end
         if not step then break end
 
-        local w = step:GetWaypoints()
-        append(w)
-        current = w[#w].Position
+        append(step, stepWaypoints)
+        current = stepWaypoints[#stepWaypoints].Position
     end
 
     if #merged >= 2 then
-        return {waypoints = merged, complete = false}
+        return {waypoints = merged, segments = segments, complete = false}
     end
     return nil
 end
@@ -1110,7 +1161,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
                     print(string.format("[Sprout Path " .. SCRIPT_VERSION .. "] chained route: %d waypoints, %s",
                         #chain.waypoints, chain.complete and "complete" or "partial"))
                 end
-                return {chained = true}, chain.waypoints, nil,
+                return {chained = true, segments = chain.segments}, chain.waypoints, nil,
                     chain.complete and goalPoint or nil, nil,
                     chain.complete and "chained" or "chained-partial"
             end
@@ -1393,11 +1444,11 @@ triggerJump = function(hum)
     if not hum or hum.Health <= 0 or hum.FloorMaterial == Enum.Material.Air then
         return false
     end
-    pcall(function()
+    local ok = pcall(function()
         hum.Jump = true
         hum:ChangeState(Enum.HumanoidStateType.Jumping)
     end)
-    return true
+    return ok
 end
 
 -- A steering direction is accepted only when the character-sized corridor is
@@ -1511,6 +1562,38 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
     return false
 end
 
+-- Fix29: a grounded landing must be near the waypoint or on its outgoing
+-- corridor, with forward movement or a vertical gain from the jump origin.
+local function jumpLandingConfirmed(route, index, pos, from)
+    local wp = route[index]
+    if not wp or not from then return false end
+    local progress = flatDistance(pos, from) >= JUMP_MIN_PROGRESS
+        or pos.Y - from.Y >= 1.5
+    if flatDistance(pos, wp.Position) <= JUMP_LANDING_RADIUS
+        and math.abs(pos.Y - wp.Position.Y) <= JUMP_LANDING_VERTICAL
+        and progress then
+        return true
+    end
+
+    local nextWp = route[index + 1]
+    if nextWp and progress then
+        local seg = Vector3.new(nextWp.Position.X - wp.Position.X, 0, nextWp.Position.Z - wp.Position.Z)
+        local len = seg.Magnitude
+        if len > 0.5 then
+            local dir = seg / len
+            local offset = Vector3.new(pos.X - wp.Position.X, 0, pos.Z - wp.Position.Z)
+            local along = offset:Dot(dir)
+            if along >= 0.5 and along <= len + JUMP_LANDING_RADIUS
+                and (offset - dir * along).Magnitude <= JUMP_LANDING_RADIUS then
+                local t = math.clamp(along / len, 0, 1)
+                local expectedY = wp.Position.Y + (nextWp.Position.Y - wp.Position.Y) * t
+                if math.abs(pos.Y - expectedY) <= JUMP_LANDING_VERTICAL then return true end
+            end
+        end
+    end
+    return false
+end
+
 local function followRoute(hum, root, route, gen, target, state, pathObject)
     local params = makeRayParams(target)
     local index = 2
@@ -1519,20 +1602,35 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
     local lhc = 0
     local jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
     local jumpCompleted, jumpAttempts = false, 0
-    local blockedIndex, blockedConnection = nil, nil
+    local jumpFrom, jumpAirAt, jumpNextAttemptAt = nil, 0, 0
+    local jumpIssued = false
+    local blockedIndex, blockedConnections = nil, {}
 
-    if pathObject and pathObject.Blocked then
-        blockedConnection = pathObject.Blocked:Connect(function(blockedWaypointIndex)
-            if blockedWaypointIndex >= index then
-                blockedIndex = blockedWaypointIndex
-            end
+    local function watchPath(path, offset)
+        local ok, signal = pcall(function() return path and path.Blocked end)
+        if not ok or not signal then return end
+        local connected, connection = pcall(function()
+            return signal:Connect(function(localIndex)
+                if type(localIndex) ~= "number" then return end
+                local globalIndex = offset + localIndex
+                if globalIndex >= index then blockedIndex = globalIndex end
+            end)
         end)
+        if connected and connection then table.insert(blockedConnections, connection) end
     end
-    local function finish(ok, reason)
-        if blockedConnection then
-            pcall(function() blockedConnection:Disconnect() end)
-            blockedConnection = nil
+    if pathObject and pathObject.chained then
+        for _, segment in ipairs(pathObject.segments or {}) do
+            watchPath(segment.path, segment.offset)
         end
+    else
+        watchPath(pathObject, 0)
+    end
+
+    local function finish(ok, reason)
+        for _, connection in ipairs(blockedConnections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        table.clear(blockedConnections)
         return ok, reason
     end
 
@@ -1542,6 +1640,8 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
             index = i
             jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
             jumpCompleted, jumpAttempts = false, 0
+            jumpFrom, jumpAirAt, jumpNextAttemptAt = nil, 0, 0
+            jumpIssued = false
         end
         state.index = i
     end
@@ -1585,10 +1685,8 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         if not isCurrentRun() then return finish(false, "Cancelled") end
         if not root.Parent or hum.Health <= 0 then return finish(false, "Character unavailable") end
         if not targetIsValid(target) then return finish(false, "Target lost") end
-        if blockedIndex and blockedIndex >= index then
-            return finish(false, "Path blocked")
-        end
-        if state.plannedFor and flatDistance(target.Position, state.plannedFor) > TARGET_REPATH_DISTANCE then
+        if blockedIndex and blockedIndex >= index then return finish(false, "Path blocked") end
+        if state.plannedFor and (target.Position - state.plannedFor).Magnitude > TARGET_REPATH_DISTANCE then
             return finish(false, "Target moved")
         end
 
@@ -1596,48 +1694,55 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         local pos = root.Position
         local wp = route[index]
 
-        -- Process a Jump waypoint BEFORE any reached-waypoint skipping. A Jump
-        -- instruction remains active until an actual airborne-to-ground cycle
-        -- is observed; proximity alone can never discard it.
         if wp.Action == Enum.PathWaypointAction.Jump and not jumpCompleted then
             local wf = flatDistance(pos, wp.Position)
             if jumpIndex ~= index and (wf <= JUMP_TRIGGER_DISTANCE or reachedWaypoint(index, pos)) then
                 jumpIndex, jumpStartedAt, jumpSawAir = index, now, false
-                jumpAttempts = 0
+                jumpAttempts, jumpNextAttemptAt = 0, 0
+                jumpFrom, jumpAirAt = nil, 0
+                jumpIssued = false
             end
             if jumpIndex == index then
-                if hum.FloorMaterial == Enum.Material.Air then
-                    jumpSawAir = true
-                elseif jumpSawAir then
-                    jumpCompleted = true
-                elseif now - jumpStartedAt >= JUMP_CONFIRM_TIMEOUT then
-                    if jumpAttempts >= 3 then
+                if jumpIssued and hum.FloorMaterial == Enum.Material.Air then
+                    if not jumpSawAir then jumpSawAir, jumpAirAt = true, now end
+                    if now - jumpAirAt >= JUMP_MAX_HOLD_TIME then
                         return finish(false, "Jump failed")
                     end
-                    if triggerJump(hum) then
-                        jumpAttempts += 1
-                        jumpStartedAt = now
+                elseif jumpSawAir then
+                    if jumpLandingConfirmed(route, index, pos, jumpFrom) then
+                        jumpCompleted = true
+                    elseif jumpAttempts >= JUMP_MAX_ATTEMPTS then
+                        return finish(false, "Jump failed")
+                    else
+                        jumpSawAir, jumpAirAt = false, 0
+                        jumpNextAttemptAt = now + JUMP_RETRY_INTERVAL
                     end
+                elseif jumpAttempts > 0 and now - jumpStartedAt >= JUMP_CONFIRM_TIMEOUT then
+                    if jumpAttempts >= JUMP_MAX_ATTEMPTS then return finish(false, "Jump failed") end
+                    jumpNextAttemptAt = now
                 end
-            end
-            if jumpIndex == index and not jumpSawAir and not jumpCompleted
-                and jumpAttempts == 0 and hum.FloorMaterial ~= Enum.Material.Air then
-                if triggerJump(hum) then
-                    jumpAttempts = 1
-                    jumpStartedAt = now
+
+                if not jumpCompleted and not jumpSawAir and hum.FloorMaterial ~= Enum.Material.Air
+                    and now >= jumpNextAttemptAt
+                    and (jumpAttempts == 0 or now - jumpStartedAt >= JUMP_RETRY_INTERVAL) then
+                    jumpAttempts += 1
+                    jumpFrom, jumpStartedAt = pos, now
+                    jumpNextAttemptAt = now + JUMP_CONFIRM_TIMEOUT
+                    jumpIssued = triggerJump(hum)
                 end
             end
         end
 
-        -- Skip all reached ordinary waypoints in one pass. Jump waypoints are
-        -- exempt until their jump has actually been completed.
+        -- Ordinary waypoints are skipped in one pass. Jump waypoints require a
+        -- confirmed landing, not just proximity or an unrelated airborne cycle.
         local skipped = false
         while index <= #route do
             wp = route[index]
-            if wp.Action == Enum.PathWaypointAction.Jump and not jumpCompleted then
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                if not jumpCompleted then break end
+            elseif not reachedWaypoint(index, pos) then
                 break
             end
-            if not reachedWaypoint(index, pos) then break end
             skipped = true
             if index == #route then return finish(true, "End") end
             aim(index + 1)
@@ -1646,36 +1751,33 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         if index > #route then return finish(true, "End") end
 
         wp = route[index]
-        local wf = flatDistance(pos, wp.Position)
         hum:MoveTo(wp.Position)
 
-        if now - lhc >= 0.15 and hum.FloorMaterial ~= Enum.Material.Air then
+        -- Recovery jumps must not masquerade as the jump instruction for this waypoint.
+        if wp.Action ~= Enum.PathWaypointAction.Jump
+            and now - lhc >= 0.15 and hum.FloorMaterial ~= Enum.Material.Air then
             lhc = now
             local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
             if tw.Magnitude > 0.5 then
                 local pr = tw.Unit * 3
                 local lo = workspace:Raycast(pos + Vector3.new(0, -1.5, 0), pr, params)
                 local hi = workspace:Raycast(pos + Vector3.new(0, 1.5, 0), pr, params)
-                if lo and not hi and safeRecoveryJump(wp, pos) then
-                    triggerJump(hum)
-                end
+                if lo and not hi and safeRecoveryJump(wp, pos) then triggerJump(hum) end
             end
         end
 
-        -- Measure horizontal progress, not total 3D displacement. A vertical
-        -- bounce must not reset the stuck timer indefinitely.
         if flatDistance(pos, lp) >= 0.8 then
             lp, lprog, tier = pos, now, 0
         else
             local stalled = now - lprog
-            if stalled >= 2.2 then
+            local jumpPending = wp.Action == Enum.PathWaypointAction.Jump
+                and jumpIndex == index and jumpAttempts > 0 and jumpAttempts < JUMP_MAX_ATTEMPTS
+            if stalled >= 2.2 and not jumpPending then
                 logStuck(hum, root, wp, params, index, #route)
                 return finish(false, "Stuck at waypoint")
-            elseif stalled >= 1.2 and tier < 2 then
+            elseif stalled >= 1.2 and tier < 2 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 2
-                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then
-                    triggerJump(hum)
-                end
+                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then triggerJump(hum) end
                 local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
                 if tw.Magnitude > 0.1 then
                     local dir = tw.Unit
@@ -1684,11 +1786,9 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                     hum:MoveTo(pos + sd * 4 + dir * 2)
                     task.wait(0.25)
                 end
-            elseif stalled >= 0.6 and tier < 1 then
+            elseif stalled >= 0.6 and tier < 1 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 1
-                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then
-                    triggerJump(hum)
-                end
+                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then triggerJump(hum) end
             end
         end
         task.wait()
@@ -1751,16 +1851,14 @@ local function runDiagnosis()
             end
         end
         local function tryPath(label, goal, agent)
-            local p = createPath(agent)
-            pcall(function() p.CalculationSecondsTimeout = COMPUTE_TIMEOUT end)
-            local ok = pcall(function() p:ComputeAsync(root.Position, goal) end)
-            local status = ok and tostring(p.Status):gsub("Enum%.PathStatus%.", "") or "Err"
-            local wp = (ok and p.Status == Enum.PathStatus.Success) and #p:GetWaypoints() or 0
-            local success = ok and p.Status == Enum.PathStatus.Success
+            local p, err = computePath(root.Position, goal, agent)
+            local success = p ~= nil
+            local wp = success and #p:GetWaypoints() or 0
             sflog(success and "INFO" or "WARN",
-                string.format("%s: %s wp=%d", label, status, wp))
+                string.format("%s: %s wp=%d", label, success and "Success" or tostring(err), wp))
             return success
         end
+
         tryPath("center strict", tgt.Position, STRICT_AGENT)
         tryPath("center thin  ", tgt.Position, RELAXED_AGENT)
         tryPath("center tiny  ", tgt.Position, TINY_AGENT)
@@ -1837,7 +1935,7 @@ local function startMovingTo(target)
                     end
                     if gen ~= movementGeneration then break end
                     for _, g in ipairs(tried or {}) do rememberFailed(g) end
-                    task.wait(0.25)
+                    task.wait(PATH_RETRY_DELAY)
                 else
                     local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
                     drawRoute(route, VIZ_PATH)
@@ -1906,6 +2004,12 @@ local function startMovingTo(target)
                             movementStatus = "Target moved; replanning"
                             table.clear(failedGoals)
                             approachFails, stuckStreak, wideMode = 0, 0, false
+                        end
+                        if reason == "Jump failed" then
+                            stuckStreak += 1
+                            rememberFailed(goal)
+                            if stuckStreak >= 2 then wideMode = true end
+                            task.wait(PATH_RETRY_DELAY)
                         end
                         if reason == "Stuck at waypoint" then
                             stuckStreak += 1
