@@ -1,4 +1,4 @@
-https://github.com/NrxsDel/SproutFinder---ChatGPT/blob/main/SproutFinder_Pathfinding.lua--[[
+--[[
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
