@@ -1,8 +1,12 @@
---[[
+https://github.com/NrxsDel/SproutFinder---ChatGPT/blob/main/SproutFinder_Pathfinding.lua--[[
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix28: fixes root-height offsets in chained/field/nudged routes; preserves
+           and confirms Jump waypoints before allowing them to be skipped;
+           adds safe landing/clearance checks to steering jumps; detects blocked
+           paths; measures horizontal progress; and removes false arrival states.
     Fix27: merged from the "fluid" follower design: (1) every waypoint that is
            already reached is skipped in ONE pass (no one-tick stall per
            waypoint); (2) the route is dropped and re-planned as soon as the
@@ -92,7 +96,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix27"
+local SCRIPT_VERSION = "Fix28"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -117,7 +121,10 @@ local hiveClaimed, hiveClaiming, currentHive = false, false, nil
 local hiveStatus = "Checking hive ownership..."
 local currentTarget, pathVizFolder = nil, nil
 local movementEnabled, movementStatus, movementGeneration = true, "Waiting for hive", 0
-local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.35, 12
+local JUMP_RETRY_INTERVAL, JUMP_TRIGGER_DISTANCE = 0.25, 14
+local JUMP_CONFIRM_TIMEOUT = 0.55
+local JUMP_MAX_HOLD_TIME = 1.8
+local STEER_JUMP_HEIGHT = 3.5
 -- Fix22: last-mile direct approach + field routing
 local DIRECT_APPROACH_RANGE    = 30    -- max horizontal studs for direct MoveTo
 local DIRECT_APPROACH_HEIGHT   = 12    -- max vertical diff we'll try to reach
@@ -680,6 +687,18 @@ local WIDE_AGENT = {
 }
 local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
+local function isAtSprout(root, target)
+    if not root or not targetIsValid(target) then return false end
+    return flatDistance(root.Position, target.Position) <= DIRECT_ARRIVE_RADIUS
+        and math.abs(root.Position.Y - target.Position.Y) <= DIRECT_ARRIVE_VERTICAL
+end
+local function getRootHeightOffset(char)
+    char = char or getCharacter()
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum then return 3 end
+    return hum.HipHeight + root.Size.Y / 2 + 0.15
+end
 local function makeRayParams(target)
     local ignore = {SproutFolder, target}
     if pathVizFolder then table.insert(ignore, pathVizFolder) end
@@ -698,7 +717,7 @@ local function projectToGround(pos, target, char, refYs, params)
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not root or not hum then return nil end
-    local rh = hum.HipHeight + root.Size.Y / 2
+    local rh = getRootHeightOffset(char)
     local best, bestScore
     for _, refY in ipairs(refYs) do
         local origin = Vector3.new(pos.X, refY + 20, pos.Z)
@@ -756,7 +775,7 @@ local function findGroundNearSprout(sprout, root, params)
             )
             if not r then return nil end
             if math.abs(r.Position.Y - root.Position.Y) <= 10 then
-                return r.Position
+                return r.Position + Vector3.new(0, getRootHeightOffset(root.Parent), 0)
             end
             y = r.Position.Y - 1
         end
@@ -790,6 +809,8 @@ local function canDirectApproach(sproutPos, rootPos, params)
     return true
 end
 
+local triggerJump
+
 -- Fix22: drive the humanoid directly at the sprout (last-mile navigation)
 local function directApproach(sprout, params, gen)
     local hum, root = getHumanoid(), getRoot()
@@ -805,14 +826,28 @@ local function directApproach(sprout, params, gen)
             and math.abs(pos.Y - sprout.Position.Y) <= DIRECT_ARRIVE_VERTICAL then
             return true
         end
+        targetXZ = Vector3.new(sprout.Position.X, pos.Y, sprout.Position.Z)
         hum:MoveTo(targetXZ)
-        if os.clock() - lastProgressAt > 0.4
-            and os.clock() - lastJumpAt > 0.6
+        if os.clock() - lastProgressAt > 0.65
+            and os.clock() - lastJumpAt > 0.8
             and hum.FloorMaterial ~= Enum.Material.Air then
-            lastJumpAt = os.clock()
-            hum.Jump = true
+            local to = Vector3.new(sprout.Position.X - pos.X, 0, sprout.Position.Z - pos.Z)
+            if to.Magnitude > 0.1 then
+                local dir = to.Unit
+                local low = workspace:Raycast(pos + Vector3.new(0, -1.2, 0), dir * 4, params)
+                local mid = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), dir * 4, params)
+                local high = workspace:Raycast(pos + Vector3.new(0, 3.0, 0), dir * 4, params)
+                local landing = workspace:Raycast(
+                    pos + dir * 5 + Vector3.new(0, 5, 0), Vector3.new(0, -14, 0), params)
+                if low and not mid and not high and landing
+                    and landing.Position.Y >= pos.Y - 7
+                    and landing.Position.Y <= pos.Y + 3.5 then
+                    lastJumpAt = os.clock()
+                    triggerJump(hum)
+                end
+            end
         end
-        if (pos - lastPos).Magnitude >= 0.5 then
+        if flatDistance(pos, lastPos) >= 0.5 then
             lastPos = pos
             lastProgressAt = os.clock()
         end
@@ -890,8 +925,6 @@ local CHAIN_MAX_HOPS = 14
 local CHAIN_FIRST_DISTANCE = 60  -- trips longer than this go to chaining as soon as the direct path fails
 
 local function buildChainedRoute(root, target, goalPoint, char, params, overBudget)
-    local hum = getHumanoid()
-    local rh = hum and (hum.HipHeight + root.Size.Y / 2) or 3
     local agents = {STRICT_AGENT, RELAXED_AGENT, TINY_AGENT}
     local merged = {}
     local current = root.Position
@@ -941,7 +974,7 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
 
         local w = step:GetWaypoints()
         append(w)
-        current = w[#w].Position + Vector3.new(0, rh, 0)
+        current = w[#w].Position
     end
 
     if #merged >= 2 then
@@ -1237,10 +1270,11 @@ local function segmentClear(a, b, params, gt)
         end
     end
     local steps = math.max(1, math.floor(len / 4))
+    local rootOffset = getRootHeightOffset()
     for s = 1, steps do
         local p = a:Lerp(b, s/steps)
         local g = workspace:Raycast(p + Vector3.new(0, 3, 0), Vector3.new(0, -9, 0), params)
-        if not g or math.abs(g.Position.Y - p.Y) > gt then return false end
+        if not g or math.abs((g.Position.Y + rootOffset) - p.Y) > gt then return false end
     end
     return true
 end
@@ -1249,11 +1283,10 @@ local function smoothWaypoints(w, params)
     local actions = {}
     for i = 1, cnt do
         local a = w[i].Action
-        if a == Enum.PathWaypointAction.Jump and i > 1 then
-            local pv, cv = w[i-1].Position, w[i].Position
-            if cv.Y - pv.Y <= DEJUMP_MAX_RISE and segmentClear(pv, cv, params, 0.8) then
-                a = Enum.PathWaypointAction.Walk
-            end
+        -- Preserve Roblox's Jump action. The route follower now executes jump
+        -- waypoints explicitly; smoothing must never silently erase them.
+        if a == Enum.PathWaypointAction.Jump then
+            a = Enum.PathWaypointAction.Jump
         end
         actions[i] = a
     end
@@ -1294,8 +1327,15 @@ local function nudgeRoute(route, params)
                 if m > MAX_NUDGE then push = push.Unit * MAX_NUDGE end
                 local c = wp.Position + push
                 local g = workspace:Raycast(c + Vector3.new(0, 3, 0), Vector3.new(0, -8, 0), params)
-                if g and math.abs(g.Position.Y - wp.Position.Y) <= 1.5 then
-                    wp.Position = Vector3.new(c.X, g.Position.Y, c.Z)
+                if g and math.abs((g.Position.Y + getRootHeightOffset()) - wp.Position.Y) <= 1.5 then
+                    local candidate = Vector3.new(c.X,
+                        g.Position.Y + getRootHeightOffset(), c.Z)
+                    local prev = route[i - 1].Position
+                    local nextPos = route[i + 1].Position
+                    if segmentClear(prev, candidate, params)
+                        and segmentClear(candidate, nextPos, params) then
+                        wp.Position = candidate
+                    end
                 end
             end
         end
@@ -1348,20 +1388,56 @@ end
 -- blocked the route before planning again.
 local STEER_LEN, STEER_SIDE_LEN, STEER_SIDE_ANGLE = 8, 5, 25
 local STEER_ANGLES = {0, 30, 60, 90, 120, 150}
+
+triggerJump = function(hum)
+    if not hum or hum.Health <= 0 or hum.FloorMaterial == Enum.Material.Air then
+        return false
+    end
+    pcall(function()
+        hum.Jump = true
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end)
+    return true
+end
+
+-- A steering direction is accepted only when the character-sized corridor is
+-- clear and the next samples have supporting ground. This avoids choosing a
+-- ray-clear direction that is actually a narrow gap or a drop.
 local function steerToward(hum, root, goalPos, gen, target, duration)
     local params = makeRayParams(target)
     local function rotate(v, deg)
         return CFrame.Angles(0, math.rad(deg), 0):VectorToWorldSpace(v)
     end
-    local function hit(dir, h, len)
-        return workspace:Raycast(root.Position + Vector3.new(0, h, 0), dir * len, params) ~= nil
+    local function hitAt(dir, h, len, lateral)
+        local side = Vector3.new(-dir.Z, 0, dir.X)
+        return workspace:Raycast(
+            root.Position + side * (lateral or 0) + Vector3.new(0, h, 0),
+            dir * len, params)
     end
-    local function lane(dir) return hit(dir, -1.5, STEER_LEN), hit(dir, 1.5, STEER_LEN) end
+    local function groundSupported(dir)
+        for _, distance in ipairs({4, 7}) do
+            local origin = root.Position + dir * distance + Vector3.new(0, 5, 0)
+            local ground = workspace:Raycast(origin, Vector3.new(0, -14, 0), params)
+            if not ground then return false end
+            local dy = ground.Position.Y - (root.Position.Y - 3)
+            if dy < -7 or dy > 3.5 then return false end
+        end
+        return true
+    end
     local function laneClear(dir)
-        local lo, hi = lane(dir)
-        if lo or hi then return false end
-        return not hit(rotate(dir, STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
-            and not hit(rotate(dir, -STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
+        for _, lateral in ipairs({-1.5, 0, 1.5}) do
+            for _, height in ipairs({0, 1.5, 3.0}) do
+                if hitAt(dir, height, STEER_LEN, lateral) then return false end
+            end
+        end
+        return groundSupported(dir)
+    end
+    local function safeJumpAhead(dir)
+        local low = hitAt(dir, -1.2, 4, 0)
+        local mid = hitAt(dir, 1.0, 4, 0)
+        local high = hitAt(dir, 3.0, 4, 0)
+        if not low or mid or high then return false end
+        return groundSupported(dir)
     end
 
     local started = os.clock()
@@ -1378,12 +1454,11 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
         heading = heading or toDir
         if side and now > sideUntil then side = nil end
 
-        local desired
-        if commitDir and now < commitUntil then
+        local desired, jumpNow
+        if commitDir and now < commitUntil and laneClear(commitDir) then
             desired = commitDir
         else
             commitDir = nil
-            local jumpNow = false
             for _, deg in ipairs(STEER_ANGLES) do
                 local sides = (deg == 0) and {1} or (side and {side, -side} or {1, -1})
                 for _, sd in ipairs(sides) do
@@ -1394,33 +1469,41 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
                             commitDir, commitUntil, side, sideUntil = dir, now + 0.9, sd, now + 2
                         end
                         break
-                    end
-                    if deg == 0 then
-                        local lo, hi = lane(dir)
-                        if lo and not hi then desired, jumpNow = dir, true; break end
+                    elseif deg == 0 and safeJumpAhead(dir) then
+                        desired, jumpNow = dir, true
+                        break
                     end
                 end
                 if desired then break end
             end
-            if not desired then
-                local sd = side or 1
-                desired = rotate(toDir, 150 * sd)
-                commitDir, commitUntil, side, sideUntil = desired, now + 0.9, sd, now + 2
-            end
-            if jumpNow and hum.FloorMaterial ~= Enum.Material.Air then hum.Jump = true end
+        end
+
+        -- No safe corridor: do not issue a blind MoveTo into the obstacle.
+        if not desired then
+            movementStatus = "No safe steering lane; replanning"
+            return false
+        end
+
+        if jumpNow and hum.FloorMaterial ~= Enum.Material.Air then
+            triggerJump(hum)
         end
 
         heading = heading * 0.65 + desired * 0.35
         heading = heading.Magnitude > 0.1 and heading.Unit or desired
-        hum:MoveTo(root.Position + heading * 12)
+        hum:MoveTo(root.Position + heading * 8)
 
-        if (root.Position - lastPos).Magnitude >= 1 then
+        local horizontalProgress = flatDistance(root.Position, lastPos)
+        if horizontalProgress >= 0.8 then
             lastPos, lastProg = root.Position, now
-        elseif now - lastProg >= 0.8 then
-            hum.Jump = true
+        elseif now - lastProg >= 0.9 then
+            -- A recovery jump is permitted only when the forward obstacle is
+            -- low, the upper body is clear, and there is ground beyond it.
+            if safeJumpAhead(desired) and hum.FloorMaterial ~= Enum.Material.Air then
+                triggerJump(hum)
+            end
             local sd = -(side or 1)
             side, sideUntil = sd, now + 2
-            commitDir, commitUntil = rotate(toDir, 90 * sd), now + 1.2
+            commitDir, commitUntil = rotate(toDir, 90 * sd), now + 0.8
             lastProg = now
         end
         task.wait(0.1)
@@ -1428,17 +1511,41 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
     return false
 end
 
-local function followRoute(hum, root, route, gen, target, state)
+local function followRoute(hum, root, route, gen, target, state, pathObject)
     local params = makeRayParams(target)
     local index = 2
     local lp, lprog = root.Position, os.clock()
     local tier, side = 0, 1
-    local lhc, lj = 0, 0
-    if #route < 2 then return true, "End" end
-    local function aim(i) index = i; state.index = i end
+    local lhc = 0
+    local jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
+    local jumpCompleted, jumpAttempts = false, 0
+    local blockedIndex, blockedConnection = nil, nil
 
-    -- Is waypoint i reached from position p? Speed-scaled radius, or already
-    -- walked past it along the segment (fast characters can skip the radius).
+    if pathObject and pathObject.Blocked then
+        blockedConnection = pathObject.Blocked:Connect(function(blockedWaypointIndex)
+            if blockedWaypointIndex >= index then
+                blockedIndex = blockedWaypointIndex
+            end
+        end)
+    end
+    local function finish(ok, reason)
+        if blockedConnection then
+            pcall(function() blockedConnection:Disconnect() end)
+            blockedConnection = nil
+        end
+        return ok, reason
+    end
+
+    if #route < 2 then return finish(true, "End") end
+    local function aim(i)
+        if i ~= index then
+            index = i
+            jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
+            jumpCompleted, jumpAttempts = false, 0
+        end
+        state.index = i
+    end
+
     local function reachedWaypoint(i, p)
         local w = route[i]
         local speed = math.max(hum.WalkSpeed, 8)
@@ -1457,73 +1564,136 @@ local function followRoute(hum, root, route, gen, target, state)
         end
         return false
     end
+
+    local function safeRecoveryJump(wp, pos)
+        local to = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
+        if to.Magnitude < 0.1 then return false end
+        local dir = to.Unit
+        local low = workspace:Raycast(pos + Vector3.new(0, -1.2, 0), dir * 4, params)
+        local mid = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), dir * 4, params)
+        local high = workspace:Raycast(pos + Vector3.new(0, 3.0, 0), dir * 4, params)
+        if not low or mid or high then return false end
+        local landing = workspace:Raycast(
+            pos + dir * 5 + Vector3.new(0, 5, 0), Vector3.new(0, -14, 0), params)
+        return landing ~= nil and landing.Position.Y >= pos.Y - 7
+            and landing.Position.Y <= pos.Y + 3.5
+    end
+
     aim(2)
     while index <= #route do
-        if gen ~= movementGeneration then return false, "Cancelled" end
-        if not isCurrentRun() then return false, "Cancelled" end
-        if not root.Parent or hum.Health <= 0 then return false, "Character unavailable" end
-        if not targetIsValid(target) then return false, "Target lost" end
-        if state.plannedFor and flatDistance(target.Position, state.plannedFor) > TARGET_REPATH_DISTANCE then
-            return false, "Target moved"
+        if gen ~= movementGeneration then return finish(false, "Cancelled") end
+        if not isCurrentRun() then return finish(false, "Cancelled") end
+        if not root.Parent or hum.Health <= 0 then return finish(false, "Character unavailable") end
+        if not targetIsValid(target) then return finish(false, "Target lost") end
+        if blockedIndex and blockedIndex >= index then
+            return finish(false, "Path blocked")
         end
+        if state.plannedFor and flatDistance(target.Position, state.plannedFor) > TARGET_REPATH_DISTANCE then
+            return finish(false, "Target moved")
+        end
+
         local now = os.clock()
         local pos = root.Position
-        -- Skip EVERY already-reached waypoint in one pass, then steer toward the
-        -- first one that is not. No stop-and-go between waypoints.
+        local wp = route[index]
+
+        -- Process a Jump waypoint BEFORE any reached-waypoint skipping. A Jump
+        -- instruction remains active until an actual airborne-to-ground cycle
+        -- is observed; proximity alone can never discard it.
+        if wp.Action == Enum.PathWaypointAction.Jump and not jumpCompleted then
+            local wf = flatDistance(pos, wp.Position)
+            if jumpIndex ~= index and (wf <= JUMP_TRIGGER_DISTANCE or reachedWaypoint(index, pos)) then
+                jumpIndex, jumpStartedAt, jumpSawAir = index, now, false
+                jumpAttempts = 0
+            end
+            if jumpIndex == index then
+                if hum.FloorMaterial == Enum.Material.Air then
+                    jumpSawAir = true
+                elseif jumpSawAir then
+                    jumpCompleted = true
+                elseif now - jumpStartedAt >= JUMP_CONFIRM_TIMEOUT then
+                    if jumpAttempts >= 3 then
+                        return finish(false, "Jump failed")
+                    end
+                    if triggerJump(hum) then
+                        jumpAttempts += 1
+                        jumpStartedAt = now
+                    end
+                end
+            end
+            if jumpIndex == index and not jumpSawAir and not jumpCompleted
+                and jumpAttempts == 0 and hum.FloorMaterial ~= Enum.Material.Air then
+                if triggerJump(hum) then
+                    jumpAttempts = 1
+                    jumpStartedAt = now
+                end
+            end
+        end
+
+        -- Skip all reached ordinary waypoints in one pass. Jump waypoints are
+        -- exempt until their jump has actually been completed.
         local skipped = false
-        while index <= #route and reachedWaypoint(index, pos) do
+        while index <= #route do
+            wp = route[index]
+            if wp.Action == Enum.PathWaypointAction.Jump and not jumpCompleted then
+                break
+            end
+            if not reachedWaypoint(index, pos) then break end
             skipped = true
-            if index == #route then return true, "End" end
+            if index == #route then return finish(true, "End") end
             aim(index + 1)
         end
         if skipped then lp, lprog, tier = pos, now, 0 end
+        if index > #route then return finish(true, "End") end
 
-        local wp = route[index]
+        wp = route[index]
         local wf = flatDistance(pos, wp.Position)
-        do
-            hum:MoveTo(wp.Position)
-            if wp.Action == Enum.PathWaypointAction.Jump then
-                if hum.FloorMaterial ~= Enum.Material.Air and wf <= JUMP_TRIGGER_DISTANCE
-                    and now - lj >= JUMP_RETRY_INTERVAL then
-                    lj = now; hum.Jump = true
+        hum:MoveTo(wp.Position)
+
+        if now - lhc >= 0.15 and hum.FloorMaterial ~= Enum.Material.Air then
+            lhc = now
+            local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
+            if tw.Magnitude > 0.5 then
+                local pr = tw.Unit * 3
+                local lo = workspace:Raycast(pos + Vector3.new(0, -1.5, 0), pr, params)
+                local hi = workspace:Raycast(pos + Vector3.new(0, 1.5, 0), pr, params)
+                if lo and not hi and safeRecoveryJump(wp, pos) then
+                    triggerJump(hum)
                 end
             end
-            if now - lhc >= 0.15 and hum.FloorMaterial ~= Enum.Material.Air then
-                lhc = now
+        end
+
+        -- Measure horizontal progress, not total 3D displacement. A vertical
+        -- bounce must not reset the stuck timer indefinitely.
+        if flatDistance(pos, lp) >= 0.8 then
+            lp, lprog, tier = pos, now, 0
+        else
+            local stalled = now - lprog
+            if stalled >= 2.2 then
+                logStuck(hum, root, wp, params, index, #route)
+                return finish(false, "Stuck at waypoint")
+            elseif stalled >= 1.2 and tier < 2 then
+                tier = 2
+                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then
+                    triggerJump(hum)
+                end
                 local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
-                if tw.Magnitude > 0.5 then
-                    local pr = tw.Unit * 3
-                    local lo = workspace:Raycast(pos + Vector3.new(0, -1.5, 0), pr, params)
-                    local hi = workspace:Raycast(pos + Vector3.new(0, 1.5, 0), pr, params)
-                    if lo and not hi then hum.Jump = true end
+                if tw.Magnitude > 0.1 then
+                    local dir = tw.Unit
+                    local sd = Vector3.new(-dir.Z, 0, dir.X) * side
+                    side = -side
+                    hum:MoveTo(pos + sd * 4 + dir * 2)
+                    task.wait(0.25)
                 end
-            end
-            if (pos - lp).Magnitude >= 1 then
-                lp, lprog, tier = pos, now, 0
-            else
-                local st = now - lprog
-                if st >= 2.2 then
-                    logStuck(hum, root, wp, params, index, #route)
-                    return false, "Stuck at waypoint"
-                elseif st >= 1.2 and tier < 2 then
-                    tier = 2
-                    local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
-                    if tw.Magnitude > 0.1 then
-                        local dir = tw.Unit
-                        local sd = Vector3.new(-dir.Z, 0, dir.X) * side
-                        side = -side
-                        hum.Jump = true
-                        hum:MoveTo(pos + sd * 6 + dir * 2)
-                        task.wait(0.4)
-                    end
-                elseif st >= 0.6 and tier < 1 then
-                    tier = 1; hum.Jump = true
+            elseif stalled >= 0.6 and tier < 1 then
+                tier = 1
+                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then
+                    triggerJump(hum)
                 end
             end
         end
         task.wait()
     end
-    return true, "End"
+    return finish(true, "End")
 end
 
 --==================================================
@@ -1651,7 +1821,7 @@ local function startMovingTo(target)
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
                     if canDirectApproach(target.Position, root.Position, rayParams) then
                         movementStatus = "Path failed; trying direct approach"
-                        if directApproach(target, rayParams, gen) then
+                        if directApproach(target, rayParams, gen) and isAtSprout(root, target) then
                             movementStatus = "Reached target"
                             break
                         end
@@ -1660,7 +1830,8 @@ local function startMovingTo(target)
                     -- the target when ComputeAsync gives no path, then plans again. Do the
                     -- same, but with obstacle steering, so NoPath never leaves us standing still.
                     movementStatus = "No route (" .. tostring(perr) .. "); walking toward Sprout"
-                    if steerToward(hum, root, target.Position, gen, target, 4) then
+                    if steerToward(hum, root, target.Position, gen, target, 4)
+                        and isAtSprout(root, target) then
                         movementStatus = "Reached target"
                         break
                     end
@@ -1681,7 +1852,7 @@ local function startMovingTo(target)
                     end
                     local state = {index = 2, plannedFor = target.Position}
                     movementStatus = "Following path"
-                    local followed, reason = followRoute(hum, root, route, gen, target, state)
+                    local followed, reason = followRoute(hum, root, route, gen, target, state, path)
                     if gen ~= movementGeneration then break end
 
                     if followed and reason == "End" then
@@ -1709,7 +1880,7 @@ local function startMovingTo(target)
                                 movementStatus = "Direct approach"
                                 arrived = directApproach(target, rayParams, gen)
                             end
-                            if arrived then
+                            if arrived and isAtSprout(root, target) then
                                 movementStatus = "Reached target"
                                 break
                             end
@@ -1717,18 +1888,16 @@ local function startMovingTo(target)
                             -- replan chooses the next-best direction.
                             approachFails += 1
                             rememberFailed(goal)
-                            if approachFails >= 4 and near <= TARGET_REACHED_DISTANCE then
-                                hum:MoveTo(root.Position)
-                                movementStatus = "Reached target"
-                                break
+                            if approachFails >= 4 then
+                                movementStatus = "Approach failed repeatedly; widening route search"
+                                wideMode = true
+                            else
+                                movementStatus = "Approach incomplete; trying another side"
                             end
-                            movementStatus = "Approach incomplete; trying another side"
-                        elseif near <= TARGET_REACHED_DISTANCE then
-                            hum:MoveTo(root.Position)
-                            movementStatus = "Reached target"
-                            break
                         else
-                            movementStatus = "Approach incomplete; replanning"
+                            movementStatus = near <= TARGET_REACHED_DISTANCE
+                                and "Near Sprout but not reached; replanning"
+                                or "Approach incomplete; replanning"
                             rememberFailed(goal)
                         end
                     elseif not followed then
@@ -1797,7 +1966,7 @@ task.spawn(function()
                 if currentTarget ~= td.instance then startMovingTo(td.instance)
                 elseif movementStatus == "Reached target" then
                     local root = getRoot()
-                    if root and flatDistance(root.Position, td.instance.Position) > TARGET_REACHED_DISTANCE then
+                    if not isAtSprout(root, td.instance) then
                         currentTarget = nil
                         startMovingTo(td.instance)
                     end
