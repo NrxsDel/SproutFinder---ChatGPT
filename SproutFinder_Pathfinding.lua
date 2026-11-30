@@ -3,6 +3,15 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix31: STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
+           so a replan can no longer walk the same route into the same spot:
+           routes that pass a remembered stall are replaced by a BYPASS route
+           (via a sideways waypoint), steering after a stall aims at that
+           bypass point, and a repeat stall at the same spot also drops a
+           client-side PathfindingModifier "stuck zone" the planner avoids.
+           Also an experimental client-side PathfindingLink pass for elevated
+           Sprouts (only after repeated failed approaches).
+           Disable with USE_STUCK_BLOCKERS / USE_CLIENT_LINKS = false.
     Fix30: (1) with StreamingEnabled the client asks the engine to stream the
            area around a far destination (and around each chained hop) before
            planning, because client paths only see streamed-in geometry;
@@ -106,7 +115,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix30"
+local SCRIPT_VERSION = "Fix31"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -702,7 +711,26 @@ local WIDE_AGENT = {
     AgentJumpHeight=8, AgentMaxSlope=45, WaypointSpacing=8,
     Costs={Water=20}
 }
-local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
+-- Fix31 flags/state (helpers further down assign to these upvalues)
+local USE_STUCK_BLOCKERS = true  -- repeat stalls at one spot also add a client-side PathfindingModifier zone
+local USE_CLIENT_LINKS = true    -- experimental: client-side PathfindingLink for elevated Sprouts
+local stuckBlockerCount = 0
+local stuckZoneFolder, navLinkFolder = nil, nil
+
+local function createPath(s)
+    local settings = s or STRICT_AGENT
+    if stuckBlockerCount > 0 then
+        -- Stuck zones carry the modifier label "SFStuck"; give it an infinite cost.
+        local copy = {}
+        for k, v in pairs(settings) do copy[k] = v end
+        local costs = {}
+        for k, v in pairs(settings.Costs or {}) do costs[k] = v end
+        costs.SFStuck = math.huge
+        copy.Costs = costs
+        settings = copy
+    end
+    return PathfindingService:CreatePath(settings)
+end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
 local function isAtSprout(root, target)
     if not root or not targetIsValid(target) then return false end
@@ -1058,7 +1086,88 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
     return nil
 end
 
-local function findApproachPath(root, target, failedGoals, primaryAgent)
+-- Fix31 (experimental): connect the ground next to an elevated Sprout to the
+-- surface the Sprout sits on with a client-side PathfindingLink, so the planner
+-- can produce a route ONTO it. The link's first waypoint becomes a Jump.
+-- Roblox documents links as world objects; whether instances a client creates
+-- affect that client's pathfinding is unverified, so this only runs after the
+-- normal ground + direct approach has failed twice, and it logs what happens.
+local LINK_LABEL = "SFSproutJump"
+local function clearNavLinks()
+    if navLinkFolder then pcall(function() navLinkFolder:Destroy() end) end
+    navLinkFolder = nil
+end
+
+local function tryClientLinkRoute(root, target, groundNear, params)
+    if not USE_CLIENT_LINKS or not groundNear then return nil end
+    local resultPath, resultWps
+    local ok, err = pcall(function()
+        clearNavLinks()
+        navLinkFolder = Instance.new("Folder")
+        navLinkFolder.Name = "SproutFinderNavLinks"
+        navLinkFolder.Parent = workspace
+
+        local function anchorAt(pos, name)
+            local part = Instance.new("Part")
+            part.Name = name
+            part.Anchored = true
+            part.CanCollide = false
+            part.CanQuery = false
+            part.CanTouch = false
+            part.Transparency = 1
+            part.Size = Vector3.new(1, 1, 1)
+            part.Position = pos
+            part.Parent = navLinkFolder
+            local att = Instance.new("Attachment")
+            att.Parent = part
+            return att
+        end
+
+        -- top of the surface the Sprout sits on (first hit just below it)
+        local hit = workspace:Raycast(
+            target.Position + Vector3.new(0, 1, 0), Vector3.new(0, -12, 0), params)
+        local top = hit and hit.Position or target.Position
+
+        local link = Instance.new("PathfindingLink")
+        link.Attachment0 = anchorAt(groundNear, "LinkStart")
+        link.Attachment1 = anchorAt(top, "LinkEnd")
+        link.IsBidirectional = false
+        link.Label = LINK_LABEL
+        link.Parent = navLinkFolder
+        task.wait(0.2) -- let the navigation mesh pick the new link up
+
+        local settings = {}
+        for k, v in pairs(STRICT_AGENT) do settings[k] = v end
+        settings.Costs = {Water = 20, [LINK_LABEL] = 1}
+
+        local p, perr = computePath(root.Position, top, settings)
+        if not p then
+            print("[Sprout Link " .. SCRIPT_VERSION .. "] no route through link (" .. tostring(perr) .. ")")
+            return
+        end
+        local out, converted = {}, false
+        for _, wp in ipairs(p:GetWaypoints()) do
+            local label = ""
+            pcall(function() label = wp.Label or "" end)
+            local action = wp.Action
+            if label == LINK_LABEL or action == Enum.PathWaypointAction.Custom then
+                -- only the link START is a jump; the end is just where we land
+                action = (not converted) and Enum.PathWaypointAction.Jump
+                    or Enum.PathWaypointAction.Walk
+                converted = true
+            end
+            table.insert(out, {Position = wp.Position, Action = action})
+        end
+        print(string.format("[Sprout Link %s] link route: %d waypoints, jumpWaypoint=%s",
+            SCRIPT_VERSION, #out, tostring(converted)))
+        resultPath, resultWps = {chained = true, segments = {}}, out
+    end)
+    clearNavLinks()
+    if not ok then warn("[Sprout Link] " .. tostring(err)) end
+    return resultPath, resultWps
+end
+
+local function findApproachPath(root, target, failedGoals, primaryAgent, options)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
     local hum = getHumanoid()
@@ -1131,6 +1240,18 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
     local tripDistance = flatDistance(root.Position, target.Position)
     local longTrip = tripDistance > CHAIN_FIRST_DISTANCE
     local chainGoal = nil
+
+    -- Pass L (Fix31, experimental): ground + direct approach already failed twice for
+    -- an elevated Sprout -> plan onto its surface through a client-side PathfindingLink.
+    if options and options.link and USE_CLIENT_LINKS and not overBudget()
+        and isSproutElevated(target, params) then
+        local groundNear = findGroundNearSprout(target, root, params)
+        local lp, lw = tryClientLinkRoute(root, target, groundNear, params)
+        if lp then
+            return lp, lw, nil, groundNear, nil, "link"
+        end
+        record("link:none")
+    end
 
     -- Pass 0: four directions around the Sprout (N, S, E, W), best side first
     do
@@ -1914,6 +2035,191 @@ end
 --==================================================
 -- MOVEMENT CONTROLLER
 --==================================================
+--==================================================
+-- STUCK MEMORY (Fix31)
+--==================================================
+-- Why it used to get stuck in the SAME places: a stall only blacklisted the
+-- approach GOAL. The route from where you stood still ran through the same
+-- obstacle (the navigation mesh believes it is walkable), and the unstick
+-- steering aimed at the very waypoint that was blocked. Now the stall LOCATION
+-- is remembered and used three ways:
+--   1. routes passing within STUCK_AVOID_RADIUS of it are replaced by a bypass
+--      route through a sideways waypoint;
+--   2. unstick steering aims at that sideways point instead of the blocker;
+--   3. a repeat stall at the same spot also adds a client-side "stuck zone"
+--      (PathfindingModifier, label SFStuck, infinite cost) the planner avoids.
+local STUCK_MERGE_RADIUS = 8
+local STUCK_AVOID_RADIUS = 5
+local STUCK_BYPASS_OFFSET = 10
+local STUCK_MEMORY_SECONDS = 90
+
+local function clearStuckBlockers()
+    if stuckZoneFolder then pcall(function() stuckZoneFolder:Destroy() end) end
+    stuckZoneFolder = nil
+    stuckBlockerCount = 0
+end
+
+local function addStuckBlocker(pos)
+    if not USE_STUCK_BLOCKERS then return end
+    pcall(function()
+        if not stuckZoneFolder or not stuckZoneFolder.Parent then
+            stuckZoneFolder = Instance.new("Folder")
+            stuckZoneFolder.Name = "SproutFinderStuckZones"
+            stuckZoneFolder.Parent = workspace
+        end
+        local existing = stuckZoneFolder:GetChildren()
+        if #existing >= 4 then existing[1]:Destroy() end
+
+        local part = Instance.new("Part")
+        part.Name = "StuckZone"
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanQuery = false
+        part.CanTouch = false
+        part.CastShadow = false
+        part.Size = Vector3.new(8, 14, 8)
+        part.Position = pos
+        part.Material = Enum.Material.Neon
+        part.Color = Color3.fromRGB(255, 60, 60)
+        part.Transparency = SHOW_PATH_VISUAL and 0.85 or 1
+        part:SetAttribute("CreatedAt", os.clock())
+        local modifier = Instance.new("PathfindingModifier")
+        modifier.Label = "SFStuck"
+        modifier.Parent = part
+        part.Parent = stuckZoneFolder
+        stuckBlockerCount = #stuckZoneFolder:GetChildren()
+        print(string.format("[Stuck zone %s] blocked (%.0f, %.0f, %.0f)",
+            SCRIPT_VERSION, pos.X, pos.Y, pos.Z))
+    end)
+end
+
+local function pruneStuckMemory(stuckPoints)
+    local now = os.clock()
+    for i = #stuckPoints, 1, -1 do
+        if now - stuckPoints[i].time > STUCK_MEMORY_SECONDS then
+            table.remove(stuckPoints, i)
+        end
+    end
+    if stuckZoneFolder then
+        for _, part in ipairs(stuckZoneFolder:GetChildren()) do
+            if now - (part:GetAttribute("CreatedAt") or 0) > STUCK_MEMORY_SECONDS then
+                part:Destroy()
+            end
+        end
+        stuckBlockerCount = #stuckZoneFolder:GetChildren()
+        if stuckBlockerCount == 0 then
+            stuckZoneFolder:Destroy()
+            stuckZoneFolder = nil
+        end
+    end
+end
+
+local function rememberStuck(stuckPoints, pos)
+    for _, s in ipairs(stuckPoints) do
+        if flatDistance(s.pos, pos) < STUCK_MERGE_RADIUS then
+            s.count += 1
+            s.pos = (s.pos + pos) / 2
+            s.time = os.clock()
+            return s
+        end
+    end
+    local s = {pos = pos, count = 1, time = os.clock()}
+    table.insert(stuckPoints, s)
+    while #stuckPoints > 6 do table.remove(stuckPoints, 1) end
+    return s
+end
+
+local function flatSegmentDistance(p, a, b)
+    local ab = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+    local ap = Vector3.new(p.X - a.X, 0, p.Z - a.Z)
+    local len2 = ab:Dot(ab)
+    local t = len2 > 0 and math.clamp(ap:Dot(ab) / len2, 0, 1) or 0
+    local closest = Vector3.new(a.X, 0, a.Z) + ab * t
+    return (Vector3.new(p.X, 0, p.Z) - closest).Magnitude, t * math.sqrt(len2)
+end
+
+-- Returns the most-repeated remembered stall that this route runs through.
+-- (A stall right under the start of the route doesn't count: we're standing there.)
+local function routeNearStuck(wps, stuckPoints)
+    if not wps or #wps < 2 or #stuckPoints == 0 then return nil end
+    local travelled, worst = 0, nil
+    for i = 2, #wps do
+        local a, b = wps[i - 1].Position, wps[i].Position
+        for _, s in ipairs(stuckPoints) do
+            local dist, along = flatSegmentDistance(s.pos, a, b)
+            if dist < STUCK_AVOID_RADIUS and travelled + along > 3 then
+                if not worst or s.count > worst.count then worst = s end
+            end
+        end
+        travelled += flatDistance(a, b)
+    end
+    return worst
+end
+
+-- A grounded point sideways of the stall (perpendicular to the way we wanted to go).
+local function bypassPoint(stuck, towardPos, side, target, char, refYs, params, stuckPoints)
+    if not char then return nil end
+    local t = Vector3.new(towardPos.X - stuck.pos.X, 0, towardPos.Z - stuck.pos.Z)
+    if t.Magnitude < 1 then return nil end
+    t = t.Unit
+    local perp = Vector3.new(-t.Z, 0, t.X) * side
+    local g = projectToGround(
+        stuck.pos + perp * STUCK_BYPASS_OFFSET + t * 3, target, char, refYs, params)
+    if not g then return nil end
+    for _, s in ipairs(stuckPoints) do
+        if s ~= stuck and flatDistance(s.pos, g) < STUCK_AVOID_RADIUS + 1 then return nil end
+    end
+    return g
+end
+
+-- root -> bypass point -> goal, merged like a chained route. Tries the side that
+-- alternates with each repeat, then the other side. Returns nil if neither works.
+local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, params)
+    if not goalPoint then return nil end
+    local char = getCharacter()
+    if not char then return nil end
+    local refYs = {math.min(target.Position.Y, root.Position.Y), target.Position.Y}
+    local first = (stuck.count % 2 == 1) and 1 or -1
+
+    local function planSegment(from, to)
+        local p = computePath(from, to, STRICT_AGENT)
+        if not p then p = computePath(from, to, RELAXED_AGENT) end
+        return p
+    end
+
+    for _, side in ipairs({first, -first}) do
+        local b = bypassPoint(stuck, goalPoint, side, target, char, refYs, params, stuckPoints)
+        if b then
+            local p1 = planSegment(root.Position, b)
+            if p1 then
+                local w1 = p1:GetWaypoints()
+                local p2 = planSegment(w1[#w1].Position, goalPoint)
+                if p2 then
+                    local w2 = p2:GetWaypoints()
+                    local merged, segments = {}, {}
+                    local function append(p, w)
+                        local offset = #merged == 0 and 0 or #merged - 1
+                        table.insert(segments, {path = p, offset = offset})
+                        for i, wp in ipairs(w) do
+                            if #merged == 0 or i > 1 then
+                                table.insert(merged, {Position = wp.Position, Action = wp.Action})
+                            elseif wp.Action == Enum.PathWaypointAction.Jump then
+                                merged[#merged].Action = Enum.PathWaypointAction.Jump
+                            end
+                        end
+                    end
+                    append(p1, w1)
+                    append(p2, w2)
+                    if not routeNearStuck(merged, stuckPoints) then
+                        return {chained = true, segments = segments}, merged, goalPoint
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function startMovingTo(target)
     if not targetIsValid(target) then return end
     if not updateHiveOwnership() then movementStatus = "Waiting for hive"; return end
@@ -1925,6 +2231,8 @@ local function startMovingTo(target)
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
             local wideMode = false -- plan with a bigger margin after repeated stalls
+            local stuckPoints = {} -- Fix31: where we got stuck on this target
+            clearStuckBlockers()
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
                 while #failedGoals > 8 do table.remove(failedGoals, 1) end
@@ -1939,14 +2247,33 @@ local function startMovingTo(target)
                     task.wait(0.1)
                 end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
+                pruneStuckMemory(stuckPoints)
 
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
                 local path, wps, perr, goal, tried, routeType =
-                    findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil)
+                    findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil,
+                        {link = approachFails >= 2})
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
+
+                -- Fix31: never walk a route straight through a spot we already got stuck at.
+                if path and #stuckPoints > 0 and routeType ~= "bypass" then
+                    local bad = routeNearStuck(wps, stuckPoints)
+                    if bad then
+                        local bpath, bwps, bgoal =
+                            buildBypassRoute(root, target, goal, bad, stuckPoints, rayParams)
+                        if bpath then
+                            path, wps, goal, routeType = bpath, bwps, bgoal or goal, "bypass"
+                            print(string.format("[Sprout Path %s] bypass route around stall #%d",
+                                SCRIPT_VERSION, bad.count))
+                        else
+                            print("[Sprout Path " .. SCRIPT_VERSION ..
+                                "] route passes a remembered stall; no bypass found")
+                        end
+                    end
+                end
 
                 if not path then
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
@@ -2003,6 +2330,7 @@ local function startMovingTo(target)
                             movementStatus = "Reached target"
                             break
                         elseif routeType == "cardinal" or routeType == "field" or routeType == "chained"
+                            or routeType == "bypass" or routeType == "link"
                             or vertical > ELEVATED_THRESHOLD then
                             -- Route ended at the approach point: close the last
                             -- stretch directly (jumping if the Sprout is elevated).
@@ -2041,6 +2369,8 @@ local function startMovingTo(target)
                         if reason == "Jump failed" then
                             stuckStreak += 1
                             rememberFailed(goal)
+                            local jsp = rememberStuck(stuckPoints, root.Position)
+                            if jsp.count >= 2 then addStuckBlocker(jsp.pos); task.wait(0.2) end
                             if stuckStreak >= 2 then wideMode = true end
                             task.wait(PATH_RETRY_DELAY)
                         end
@@ -2048,11 +2378,25 @@ local function startMovingTo(target)
                             stuckStreak += 1
                             rememberFailed(goal) -- avoid this side next time
 
-                            -- Squeeze past whatever blocked us before planning again.
+                            -- Fix31: remember WHERE it happened; a repeat at the same spot
+                            -- also drops a stuck zone the planner will route around.
+                            local sp = rememberStuck(stuckPoints, root.Position)
+                            if sp.count >= 2 then
+                                addStuckBlocker(sp.pos)
+                                task.wait(0.2) -- let the navigation mesh pick the zone up
+                            end
+
+                            -- Squeeze past it: steer to a point SIDEWAYS of the stall rather
+                            -- than at the blocked waypoint itself.
                             local stuckWp = route[state.index]
                             if stuckWp then
+                                local aimAt = stuckWp.Position
+                                local bp = bypassPoint(sp, stuckWp.Position,
+                                    (sp.count % 2 == 1) and 1 or -1, target, getCharacter(),
+                                    {root.Position.Y, target.Position.Y}, rayParams, stuckPoints)
+                                if bp then aimAt = bp end
                                 movementStatus = "Stuck - steering around obstacle"
-                                steerToward(hum, root, stuckWp.Position, gen, target, 2.5)
+                                steerToward(hum, root, aimAt, gen, target, 2.5)
                                 if gen ~= movementGeneration then break end
                             end
 
@@ -2070,7 +2414,7 @@ local function startMovingTo(target)
                 task.wait(0.05)
             end
         end, debug.traceback)
-        if gen == movementGeneration then clearPathViz() end
+        if gen == movementGeneration then clearPathViz(); clearStuckBlockers() end
         if not ok then
             warn("[Sprout Movement] " .. tostring(err))
             if gen == movementGeneration then
@@ -2813,6 +3157,8 @@ task.spawn(function()
     for s in pairs(Tracked) do removeESP(s) end
     pcall(function() idledConnection:Disconnect() end)
     pcall(function() if pathVizFolder then pathVizFolder:Destroy() end end)
+    pcall(function() if stuckZoneFolder then stuckZoneFolder:Destroy() end end)
+    pcall(function() if navLinkFolder then navLinkFolder:Destroy() end end)
     pcall(function() screen:Destroy() end)
 end)
 
