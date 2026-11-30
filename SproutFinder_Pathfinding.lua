@@ -3,6 +3,10 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix25: long routes. If a long direct path fails (Roblox often returns
+           NoPath past a certain distance), short hops are now CHAINED into
+           one long route before moving, instead of walking one short hop and
+           replanning. Every plan logs a [Route] line (kind, waypoints, length).
     Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
            replanning after repeated stalls, and a [Stuck] log line that names
            the object blocking the character (so we can see what it is).
@@ -80,7 +84,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix24"
+local SCRIPT_VERSION = "Fix25"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -646,7 +650,7 @@ local function targetIsValid(t) return t ~= nil and t.Parent == SproutFolder and
 --==================================================
 -- PATHFINDING
 --==================================================
-local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 0.35, 5.0
+local DEBUG_PATHING, COMPUTE_TIMEOUT, PATH_BUDGET_SECONDS = true, 0.6, 5.0
 local STRICT_AGENT = {
     AgentRadius=AGENT_RADIUS, AgentHeight=AGENT_HEIGHT,
     AgentCanJump=AGENT_CAN_JUMP, AgentJumpHeight=AGENT_JUMP_HEIGHT,
@@ -868,6 +872,76 @@ local function scoreApproachPoint(ground, sproutPos, params)
     return score
 end
 
+-- Fix25: chained hops ---------------------------------------------------
+-- Long direct paths often fail. Instead, route in hops (45 studs, then 30,
+-- then 18 if a hop fails), starting each hop where the previous one ended, and
+-- join them into ONE long route. A complete chain reaches `goalPoint`; if the
+-- time budget runs out first, the long partial route is still returned.
+local CHAIN_HOP_DISTANCES = {45, 30, 18}
+local CHAIN_MAX_HOPS = 14
+local CHAIN_FIRST_DISTANCE = 60  -- trips longer than this go to chaining as soon as the direct path fails
+
+local function buildChainedRoute(root, target, goalPoint, char, params, overBudget)
+    local hum = getHumanoid()
+    local rh = hum and (hum.HipHeight + root.Size.Y / 2) or 3
+    local agents = {STRICT_AGENT, RELAXED_AGENT, TINY_AGENT}
+    local merged = {}
+    local current = root.Position
+
+    local function append(waypoints)
+        for i, wp in ipairs(waypoints) do
+            if #merged == 0 or i > 1 then
+                table.insert(merged, {Position = wp.Position, Action = wp.Action})
+            end
+        end
+    end
+
+    for _ = 1, CHAIN_MAX_HOPS do
+        if overBudget() or not targetIsValid(target) then break end
+        local remaining = Vector3.new(goalPoint.X - current.X, 0, goalPoint.Z - current.Z)
+        local dist = remaining.Magnitude
+
+        -- last hop: the goal itself is within one hop
+        if dist <= CHAIN_HOP_DISTANCES[1] + 5 then
+            for _, agent in ipairs(agents) do
+                if overBudget() then break end
+                local p = computePath(current, goalPoint, agent)
+                if p then
+                    append(p:GetWaypoints())
+                    return {waypoints = merged, complete = true}
+                end
+            end
+            break
+        end
+
+        local step = nil
+        for _, hopDist in ipairs(CHAIN_HOP_DISTANCES) do
+            if hopDist < dist then
+                local sub = projectToGround(
+                    current + remaining.Unit * hopDist, target, char, current.Y, params)
+                if sub then
+                    for _, agent in ipairs(agents) do
+                        if overBudget() then break end
+                        local p = computePath(current, sub, agent)
+                        if p then step = p; break end
+                    end
+                end
+            end
+            if step then break end
+        end
+        if not step then break end
+
+        local w = step:GetWaypoints()
+        append(w)
+        current = w[#w].Position + Vector3.new(0, rh, 0)
+    end
+
+    if #merged >= 2 then
+        return {waypoints = merged, complete = false}
+    end
+    return nil
+end
+
 local function findApproachPath(root, target, failedGoals, primaryAgent)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
@@ -929,6 +1003,10 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
         return math.abs(a.Y - root.Position.Y) < math.abs(b.Y - root.Position.Y)
     end)
 
+    local tripDistance = flatDistance(root.Position, target.Position)
+    local longTrip = tripDistance > CHAIN_FIRST_DISTANCE
+    local chainGoal = nil
+
     -- Pass 0: four directions around the Sprout (N, S, E, W), best side first
     do
         local sides = {}
@@ -950,6 +1028,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
             end
         end
         table.sort(sides, function(a, b) return a.score < b.score end)
+        if sides[1] then chainGoal = sides[1].pos end
 
         local cbest, cwps, ccost, cgoal, cname
         local successes = 0
@@ -969,6 +1048,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
                 end
             else
                 record("side" .. side.name .. ":" .. tostring(err))
+                if longTrip then break end -- long direct paths fail; go chain hops instead
             end
         end
         if cbest then
@@ -976,6 +1056,24 @@ local function findApproachPath(root, target, failedGoals, primaryAgent)
                 print("[Sprout Path " .. SCRIPT_VERSION .. "] approach side " .. cname)
             end
             return cbest, cwps, nil, cgoal, nil, "cardinal"
+        end
+    end
+
+    -- Pass 0b (Fix25): long trip and the direct route failed -> chain hops
+    if longTrip and not overBudget() then
+        local goalPoint = chainGoal or grounded[1]
+        if goalPoint then
+            local chain = buildChainedRoute(root, target, goalPoint, char, params, overBudget)
+            if chain then
+                if DEBUG_PATHING then
+                    print(string.format("[Sprout Path " .. SCRIPT_VERSION .. "] chained route: %d waypoints, %s",
+                        #chain.waypoints, chain.complete and "complete" or "partial"))
+                end
+                return {chained = true}, chain.waypoints, nil,
+                    chain.complete and goalPoint or nil, nil,
+                    chain.complete and "chained" or "chained-partial"
+            end
+            record("chain:failed")
         end
     end
 
@@ -1535,6 +1633,15 @@ local function startMovingTo(target)
                 else
                     local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
                     drawRoute(route, VIZ_PATH)
+                    if DEBUG_PATHING then
+                        local len = 0
+                        for i = 2, #route do
+                            len += (route[i].Position - route[i - 1].Position).Magnitude
+                        end
+                        print(string.format("[Route %s] kind=%s wp=%d len=%.0f toTarget=%.0f",
+                            SCRIPT_VERSION, tostring(routeType or "ring"), #route, len,
+                            flatDistance(root.Position, target.Position)))
+                    end
                     local state = {index = 2}
                     movementStatus = "Following path"
                     local followed, reason = followRoute(hum, root, route, gen, target, state)
@@ -1556,7 +1663,7 @@ local function startMovingTo(target)
                             hum:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
-                        elseif routeType == "cardinal" or routeType == "field"
+                        elseif routeType == "cardinal" or routeType == "field" or routeType == "chained"
                             or vertical > ELEVATED_THRESHOLD then
                             -- Route ended at the approach point: close the last
                             -- stretch directly (jumping if the Sprout is elevated).
