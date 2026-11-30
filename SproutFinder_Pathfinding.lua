@@ -3,6 +3,9 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
+           replanning after repeated stalls, and a [Stuck] log line that names
+           the object blocking the character (so we can see what it is).
     Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
            short, the next-best side is tried; failed-goal list can no longer
            lock out every approach point; elevated-sprout field route runs
@@ -77,7 +80,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix23"
+local SCRIPT_VERSION = "Fix24"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -657,6 +660,12 @@ local TINY_AGENT = {
     AgentRadius=0.5, AgentHeight=2, AgentCanJump=true,
     AgentJumpHeight=14, AgentMaxSlope=85, WaypointSpacing=4
 }
+-- Fix24: wider/taller margin, used after repeated stalls so routes keep away
+-- from walls and tight gaps.
+local WIDE_AGENT = {
+    AgentRadius=3.5, AgentHeight=6, AgentCanJump=true,
+    AgentJumpHeight=8, AgentMaxSlope=45, WaypointSpacing=8
+}
 local function createPath(s) return PathfindingService:CreatePath(s or STRICT_AGENT) end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
 local function makeRayParams(target)
@@ -859,7 +868,7 @@ local function scoreApproachPoint(ground, sproutPos, params)
     return score
 end
 
-local function findApproachPath(root, target, failedGoals)
+local function findApproachPath(root, target, failedGoals, primaryAgent)
     local char = getCharacter()
     if not char then return nil, nil, "Character unavailable" end
     local hum = getHumanoid()
@@ -869,6 +878,7 @@ local function findApproachPath(root, target, failedGoals)
     end
     if not root.Parent then return nil, nil, "Character unavailable" end
 
+    local primary = primaryAgent or STRICT_AGENT
     local startedAt = os.clock()
     local function overBudget() return os.clock() - startedAt > PATH_BUDGET_SECONDS end
     local params = makeRayParams(target)
@@ -946,7 +956,7 @@ local function findApproachPath(root, target, failedGoals)
         for _, side in ipairs(sides) do
             if successes >= CARDINAL_SUCCESS_LIMIT or overBudget() then break end
             if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-            local p, err = computePath(root.Position, side.pos, STRICT_AGENT)
+            local p, err = computePath(root.Position, side.pos, primary)
             if p then
                 successes += 1
                 local w = p:GetWaypoints()
@@ -974,7 +984,7 @@ local function findApproachPath(root, target, failedGoals)
     for i = 1, #grounded do
         if succ >= BEST_OF_PATHS or overBudget() then break end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-        local p, err = computePath(root.Position, grounded[i], STRICT_AGENT)
+        local p, err = computePath(root.Position, grounded[i], primary)
         if p then
             local w = p:GetWaypoints(); local c = pathLength(w); succ += 1
             if c < bcost then best, bwp, bcost, bgoal = p, w, c, grounded[i] end
@@ -1190,6 +1200,128 @@ end
 --==================================================
 -- ROUTE FOLLOWER
 --==================================================
+-- Fix24: write one log line describing what is in front of a stuck character.
+local function logStuck(hum, root, wp, params, index, total)
+    pcall(function()
+        local pos = root.Position
+        local flat = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
+        local dir = flat.Magnitude > 0.1 and flat.Unit or root.CFrame.LookVector
+        local parts = {}
+        local function probe(label, height)
+            local hit = workspace:Raycast(pos + Vector3.new(0, height, 0), dir * 4, params)
+            if hit then
+                local inst = hit.Instance
+                local sizeText = "?"
+                pcall(function()
+                    sizeText = string.format("%.1fx%.1fx%.1f", inst.Size.X, inst.Size.Y, inst.Size.Z)
+                end)
+                table.insert(parts, string.format("%s=%s/%s cc=%s size=%s d=%.1f", label,
+                    inst.Parent and inst.Parent.Name or "?", inst.Name,
+                    tostring(inst.CanCollide), sizeText, hit.Distance))
+            else
+                table.insert(parts, label .. "=clear")
+            end
+        end
+        probe("foot", -2.2); probe("knee", -1); probe("chest", 1); probe("head", 2.5)
+        local down = workspace:Raycast(pos + dir * 3, Vector3.new(0, -8, 0), params)
+        table.insert(parts, "ground-ahead=" .. (down
+            and string.format("dY=%.1f", down.Position.Y - (pos.Y - 3)) or "NONE(gap?)"))
+        local state = (tostring(hum:GetState()):gsub("Enum%.HumanoidStateType%.", ""))
+        warn(string.format("[Stuck %s] pos=(%.0f,%.0f,%.0f) wp %d/%d dist=%.1f state=%s | %s",
+            SCRIPT_VERSION, pos.X, pos.Y, pos.Z, index, total, flat.Magnitude,
+            state, table.concat(parts, ", ")))
+        if SHOW_PATH_VISUAL then
+            drawDot(pos + Vector3.new(0, 2, 0), Color3.fromRGB(255, 0, 0), 2.2)
+        end
+    end)
+end
+
+-- Fix24: obstacle-avoiding walk toward a point. Probes ahead with raycasts,
+-- commits to a detour side (so it doesn't flip back into the obstacle), hops
+-- low obstacles, and smooths its heading. Used to squeeze past whatever
+-- blocked the route before planning again.
+local STEER_LEN, STEER_SIDE_LEN, STEER_SIDE_ANGLE = 8, 5, 25
+local STEER_ANGLES = {0, 30, 60, 90, 120, 150}
+local function steerToward(hum, root, goalPos, gen, target, duration)
+    local params = makeRayParams(target)
+    local function rotate(v, deg)
+        return CFrame.Angles(0, math.rad(deg), 0):VectorToWorldSpace(v)
+    end
+    local function hit(dir, h, len)
+        return workspace:Raycast(root.Position + Vector3.new(0, h, 0), dir * len, params) ~= nil
+    end
+    local function lane(dir) return hit(dir, -1.5, STEER_LEN), hit(dir, 1.5, STEER_LEN) end
+    local function laneClear(dir)
+        local lo, hi = lane(dir)
+        if lo or hi then return false end
+        return not hit(rotate(dir, STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
+            and not hit(rotate(dir, -STEER_SIDE_ANGLE), 0, STEER_SIDE_LEN)
+    end
+
+    local started = os.clock()
+    local commitDir, commitUntil, side, sideUntil, heading = nil, 0, nil, 0, nil
+    local lastPos, lastProg = root.Position, started
+
+    while os.clock() - started < duration do
+        if gen ~= movementGeneration or not isCurrentRun() then return false end
+        if not root.Parent or hum.Health <= 0 or not targetIsValid(target) then return false end
+        local now = os.clock()
+        local to = Vector3.new(goalPos.X - root.Position.X, 0, goalPos.Z - root.Position.Z)
+        if to.Magnitude <= 3 then return true end
+        local toDir = to.Unit
+        heading = heading or toDir
+        if side and now > sideUntil then side = nil end
+
+        local desired
+        if commitDir and now < commitUntil then
+            desired = commitDir
+        else
+            commitDir = nil
+            local jumpNow = false
+            for _, deg in ipairs(STEER_ANGLES) do
+                local sides = (deg == 0) and {1} or (side and {side, -side} or {1, -1})
+                for _, sd in ipairs(sides) do
+                    local dir = rotate(toDir, deg * sd)
+                    if laneClear(dir) then
+                        desired = dir
+                        if deg ~= 0 then
+                            commitDir, commitUntil, side, sideUntil = dir, now + 0.9, sd, now + 2
+                        end
+                        break
+                    end
+                    if deg == 0 then
+                        local lo, hi = lane(dir)
+                        if lo and not hi then desired, jumpNow = dir, true; break end
+                    end
+                end
+                if desired then break end
+            end
+            if not desired then
+                local sd = side or 1
+                desired = rotate(toDir, 150 * sd)
+                commitDir, commitUntil, side, sideUntil = desired, now + 0.9, sd, now + 2
+            end
+            if jumpNow and hum.FloorMaterial ~= Enum.Material.Air then hum.Jump = true end
+        end
+
+        heading = heading * 0.65 + desired * 0.35
+        heading = heading.Magnitude > 0.1 and heading.Unit or desired
+        hum:MoveTo(root.Position + heading * 12)
+
+        if (root.Position - lastPos).Magnitude >= 1 then
+            lastPos, lastProg = root.Position, now
+        elseif now - lastProg >= 0.8 then
+            hum.Jump = true
+            local sd = -(side or 1)
+            side, sideUntil = sd, now + 2
+            commitDir, commitUntil = rotate(toDir, 90 * sd), now + 1.2
+            lastProg = now
+        end
+        task.wait(0.1)
+    end
+    return false
+end
+
 local function followRoute(hum, root, route, gen, target, state)
     local params = makeRayParams(target)
     local index = 2
@@ -1248,7 +1380,9 @@ local function followRoute(hum, root, route, gen, target, state)
                 lp, lprog, tier = pos, now, 0
             else
                 local st = now - lprog
-                if st >= 2.2 then return false, "Stuck at waypoint"
+                if st >= 2.2 then
+                    logStuck(hum, root, wp, params, index, #route)
+                    return false, "Stuck at waypoint"
                 elseif st >= 1.2 and tier < 2 then
                     tier = 2
                     local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
@@ -1367,6 +1501,7 @@ local function startMovingTo(target)
     task.spawn(function()
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
+            local wideMode = false -- plan with a bigger margin after repeated stalls
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
                 while #failedGoals > 8 do table.remove(failedGoals, 1) end
@@ -1382,7 +1517,7 @@ local function startMovingTo(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
                 local path, wps, perr, goal, tried, routeType =
-                    findApproachPath(root, target, failedGoals)
+                    findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil)
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
 
@@ -1406,6 +1541,7 @@ local function startMovingTo(target)
                     if gen ~= movementGeneration then break end
 
                     if followed and reason == "End" then
+                        wideMode, stuckStreak = false, 0
                         local moved = (target.Position - tpp).Magnitude
                         local near = flatDistance(root.Position, target.Position)
                         local vertical = math.abs(root.Position.Y - target.Position.Y)
@@ -1456,9 +1592,19 @@ local function startMovingTo(target)
                         if reason == "Stuck at waypoint" then
                             stuckStreak += 1
                             rememberFailed(goal) -- avoid this side next time
+
+                            -- Squeeze past whatever blocked us before planning again.
+                            local stuckWp = route[state.index]
+                            if stuckWp then
+                                movementStatus = "Stuck - steering around obstacle"
+                                steerToward(hum, root, stuckWp.Position, gen, target, 2.5)
+                                if gen ~= movementGeneration then break end
+                            end
+
+                            -- Same place keeps blocking us: plan with a wider margin.
                             if stuckStreak >= 2 then
-                                stuckStreak = 0
-                                movementStatus = "Blocked; trying another path"
+                                wideMode = true
+                                movementStatus = "Blocked; planning with a wider margin"
                             end
                         end
                     else
