@@ -3,6 +3,11 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix27: merged from the "fluid" follower design: (1) every waypoint that is
+           already reached is skipped in ONE pass (no one-tick stall per
+           waypoint); (2) the route is dropped and re-planned as soon as the
+           Sprout moves more than TARGET_REPATH_DISTANCE from where it was
+           planned (previously only checked when a route finished).
     Fix26: Infinite Yield lessons: when no route exists, walk toward the
            Sprout with obstacle steering (IY falls back to a plain MoveTo)
            instead of idling; stand up first if seated.
@@ -87,7 +92,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix26"
+local SCRIPT_VERSION = "Fix27"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -1431,35 +1436,51 @@ local function followRoute(hum, root, route, gen, target, state)
     local lhc, lj = 0, 0
     if #route < 2 then return true, "End" end
     local function aim(i) index = i; state.index = i end
+
+    -- Is waypoint i reached from position p? Speed-scaled radius, or already
+    -- walked past it along the segment (fast characters can skip the radius).
+    local function reachedWaypoint(i, p)
+        local w = route[i]
+        local speed = math.max(hum.WalkSpeed, 8)
+        local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
+        if i == #route then reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE * 0.4)) end
+        local ht = (i == #route) and 5 or 8
+        local dy = math.abs(p.Y - w.Position.Y)
+        local f = flatDistance(p, w.Position)
+        if f <= reach and dy <= ht then return true end
+        local pv = route[i - 1].Position
+        local seg = Vector3.new(w.Position.X - pv.X, 0, w.Position.Z - pv.Z)
+        local sl = seg.Magnitude
+        if sl > 1 then
+            local along = Vector3.new(p.X - pv.X, 0, p.Z - pv.Z):Dot(seg / sl)
+            if along >= sl and f <= reach + 1.5 and dy <= ht then return true end
+        end
+        return false
+    end
     aim(2)
     while index <= #route do
         if gen ~= movementGeneration then return false, "Cancelled" end
         if not isCurrentRun() then return false, "Cancelled" end
         if not root.Parent or hum.Health <= 0 then return false, "Character unavailable" end
         if not targetIsValid(target) then return false, "Target lost" end
+        if state.plannedFor and flatDistance(target.Position, state.plannedFor) > TARGET_REPATH_DISTANCE then
+            return false, "Target moved"
+        end
         local now = os.clock()
         local pos = root.Position
-        local wp = route[index]
-        local speed = math.max(hum.WalkSpeed, 8)
-        local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
-        if index == #route then reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE*0.4)) end
-        local wf = flatDistance(pos, wp.Position)
-        local ht = index == #route and 5 or 8
-        local reached = wf <= reach and math.abs(pos.Y - wp.Position.Y) <= ht
-        if not reached then
-            local pv = route[index-1].Position
-            local seg = Vector3.new(wp.Position.X - pv.X, 0, wp.Position.Z - pv.Z)
-            local sl = seg.Magnitude
-            if sl > 1 then
-                local along = Vector3.new(pos.X - pv.X, 0, pos.Z - pv.Z):Dot(seg/sl)
-                reached = along >= sl and wf <= reach + 1.5 and math.abs(pos.Y - wp.Position.Y) <= ht
-            end
-        end
-        if reached then
-            lp, lprog, tier = pos, now, 0
+        -- Skip EVERY already-reached waypoint in one pass, then steer toward the
+        -- first one that is not. No stop-and-go between waypoints.
+        local skipped = false
+        while index <= #route and reachedWaypoint(index, pos) do
+            skipped = true
             if index == #route then return true, "End" end
             aim(index + 1)
-        else
+        end
+        if skipped then lp, lprog, tier = pos, now, 0 end
+
+        local wp = route[index]
+        local wf = flatDistance(pos, wp.Position)
+        do
             hum:MoveTo(wp.Position)
             if wp.Action == Enum.PathWaypointAction.Jump then
                 if hum.FloorMaterial ~= Enum.Material.Air and wf <= JUMP_TRIGGER_DISTANCE
@@ -1658,7 +1679,7 @@ local function startMovingTo(target)
                             SCRIPT_VERSION, tostring(routeType or "ring"), #route, len,
                             flatDistance(root.Position, target.Position)))
                     end
-                    local state = {index = 2}
+                    local state = {index = 2, plannedFor = target.Position}
                     movementStatus = "Following path"
                     local followed, reason = followRoute(hum, root, route, gen, target, state)
                     if gen ~= movementGeneration then break end
@@ -1712,6 +1733,11 @@ local function startMovingTo(target)
                         end
                     elseif not followed then
                         movementStatus = "Replanning: " .. tostring(reason)
+                        if reason == "Target moved" then
+                            movementStatus = "Target moved; replanning"
+                            table.clear(failedGoals)
+                            approachFails, stuckStreak, wideMode = 0, 0, false
+                        end
                         if reason == "Stuck at waypoint" then
                             stuckStreak += 1
                             rememberFailed(goal) -- avoid this side next time
