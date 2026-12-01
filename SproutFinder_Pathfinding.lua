@@ -1,9 +1,20 @@
---[[
+=== SPROUT FINDER DIAGNOSTIC ===
+loadstring: function
+HttpGet: function
+HTTP success: true
+Response type: string
+Response length: 130998
+First 100 characters: --[[
+    BEE SWARM SIMULATOR
+    SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
+    Delta Androi
+Compilation result: nil
+COMPILATION ERROR: [string "mgAIdvOzyKGjRNPIVASW"]:2881: Out of local registers when trying to allocate listLayout: exceeded limit 200--[[
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
-    Fix31: STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
+    Fix32: UI scope split to avoid Luau 200-local register limit. STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
            so a replan can no longer walk the same route into the same spot:
            routes that pass a remembered stall are replaced by a BYPASS route
            (via a sideways waypoint), steering after a stall aims at that
@@ -90,7 +101,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix31"
+local SCRIPT_VERSION = "Fix32"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -2522,6 +2533,7 @@ local function hopToRandomServer(force, resetAfterLoot)
     end)
 end
 
+local function buildUI()
 --==================================================
 -- GUI HELPERS
 --==================================================
@@ -3040,9 +3052,7 @@ menuButton.Activated:Connect(function()
     if menu.Visible then showTab(activeTab) end
 end)
 
---==================================================
--- STOP / HOP / TELEPORT
---==================================================
+
 local function updateStopButton()
     if autoHoppingEnabled then
         stopButton.Text = "STOP"
@@ -3053,17 +3063,34 @@ local function updateStopButton()
     end
 end
 
-stopButton.Activated:Connect(function()
+return {
+    screen = screen,
+    stopButton = stopButton,
+    hopButton = hopButton,
+    timerLabel = timerLabel,
+    movementLabel = movementLabel,
+    scriptDiagLabel = scriptDiagLabel,
+    showTab = showTab,
+    updateStopButton = updateStopButton,
+}
+end
+
+local ui = buildUI()
+
+--==================================================
+-- STOP / HOP / TELEPORT
+--==================================================
+ui.stopButton.Activated:Connect(function()
     autoHoppingEnabled = not autoHoppingEnabled
     noSproutSince, lootGraceActive = os.clock(), false
     local ok, f = pcall(scan)
     previouslyFound = ok and f or false
-    updateStopButton()
+    ui.updateStopButton()
     notify(autoHoppingEnabled and "Automatic server hopping resumed."
         or "Automatic hopping stopped. ESP remains active.")
 end)
 
-hopButton.Activated:Connect(function() hopToRandomServer(true, false) end)
+ui.hopButton.Activated:Connect(function() hopToRandomServer(true, false) end)
 
 TeleportService.TeleportInitFailed:Connect(function(player, result, err)
     if player == Player then
@@ -3077,8 +3104,8 @@ end)
 --==================================================
 resetCamera()
 loadFieldZones()
-showTab("FIELDS")
-updateStopButton()
+ui.showTab("FIELDS")
+ui.updateStopButton()
 print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded; streaming=" .. tostring(workspace.StreamingEnabled) .. "; " .. getCameraDiagnostic())
 notify("Sprout Finder " .. SCRIPT_VERSION .. " loaded. Checking hive ownership...")
 
@@ -3091,11 +3118,11 @@ task.spawn(function()
         local ok, found = pcall(scan)
         if ok then
             if not updateHiveOwnership() then
-                timerLabel.Text = hiveStatus
+                ui.timerLabel.Text = hiveStatus
                 previouslyFound = found; noSproutSince = os.clock(); lootGraceActive = false
             elseif not autoHoppingEnabled then
                 previouslyFound = found; noSproutSince = os.clock(); lootGraceActive = false
-                timerLabel.Text = "AUTO HOP: STOPPED"
+                ui.timerLabel.Text = "AUTO HOP: STOPPED"
             else
                 if found then noSproutSince = os.clock(); lootGraceActive = false
                 elseif previouslyFound then
@@ -3103,13 +3130,13 @@ task.spawn(function()
                     notify("Matching Sprout disappeared! 30 seconds to loot.")
                 end
                 previouslyFound = found
-                if found then timerLabel.Text = "SPROUT FOUND - STAYING"
-                elseif hopping then timerLabel.Text = "JOINING SERVER..."
+                if found then ui.timerLabel.Text = "SPROUT FOUND - STAYING"
+                elseif hopping then ui.timerLabel.Text = "JOINING SERVER..."
                 else
                     local wt = lootGraceActive and POST_SPROUT_LOOT_TIME or AUTO_HOP_DELAY
                     local el = os.clock() - noSproutSince
                     local rem = math.max(0, math.ceil(wt - el))
-                    timerLabel.Text = (lootGraceActive and "LOOT TIME: " or "NEXT HOP: ") .. rem .. "s"
+                    ui.timerLabel.Text = (lootGraceActive and "LOOT TIME: " or "NEXT HOP: ") .. rem .. "s"
                     if rem <= 0 then
                         local sr = lootGraceActive
                         lootGraceActive = false
@@ -3118,11 +3145,11 @@ task.spawn(function()
                 end
             end
         else
-            timerLabel.Text = "SCANNER ERROR"
+            ui.timerLabel.Text = "SCANNER ERROR"
             warn("[Sprout Finder] Scan error:", found)
         end
-        movementLabel.Text = "MOVE: " .. movementStatus
-        scriptDiagLabel.Text = string.format("run %d/%d active=%s\ntarget=%s gen=%d",
+        ui.movementLabel.Text = "MOVE: " .. movementStatus
+        ui.scriptDiagLabel.Text = string.format("run %d/%d active=%s\ntarget=%s gen=%d",
             RUN_ID, runEnv.__SproutFinderRun, tostring(isCurrentRun()),
             currentTarget and getSproutType(currentTarget) or "none",
             movementGeneration)
@@ -3134,7 +3161,7 @@ task.spawn(function()
     pcall(function() if pathVizFolder then pathVizFolder:Destroy() end end)
     pcall(function() if stuckZoneFolder then stuckZoneFolder:Destroy() end end)
     pcall(function() if navLinkFolder then navLinkFolder:Destroy() end end)
-    pcall(function() screen:Destroy() end)
+    pcall(function() ui.screen:Destroy() end)
 end)
 
 notify("Sprout Finder initialized!")
