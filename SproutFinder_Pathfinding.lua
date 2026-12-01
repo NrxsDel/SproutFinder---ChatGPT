@@ -1,11 +1,6 @@
 --[[
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
-    Delta Androi
-Compilation result: nil
-COMPILATION ERROR: [string "mgAIdvOzyKGjRNPIVASW"]:2881: Out of local registers when trying to allocate listLayout: exceeded limit 200--[[
-    BEE SWARM SIMULATOR
-    SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
     Fix32: UI scope split to avoid Luau 200-local register limit. STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
