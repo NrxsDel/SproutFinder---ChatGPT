@@ -22,32 +22,7 @@
     Fix29: adds a wall-clock ComputeAsync timeout, single-flight path requests,
            mapped Blocked events for chained routes, verified jump landings,
            3D target movement checks, and the configured retry delay.
-    Fix28: fixes root-height offsets in chained/field/nudged routes; preserves
-           and confirms Jump waypoints before allowing them to be skipped;
-           adds safe landing/clearance checks to steering jumps; detects blocked
-           paths; measures horizontal progress; and removes false arrival states.
-    Fix27: merged from the "fluid" follower design: (1) every waypoint that is
-           already reached is skipped in ONE pass (no one-tick stall per
-           waypoint); (2) the route is dropped and re-planned as soon as the
-           Sprout moves more than TARGET_REPATH_DISTANCE from where it was
-           planned (previously only checked when a route finished).
-    Fix26: Infinite Yield lessons: when no route exists, walk toward the
-           Sprout with obstacle steering (IY falls back to a plain MoveTo)
-           instead of idling; stand up first if seated.
-    Fix25: long routes. If a long direct path fails (Roblox often returns
-           NoPath past a certain distance), short hops are now CHAINED into
-           one long route before moving, instead of walking one short hop and
-           replanning. Every plan logs a [Route] line (kind, waypoints, length).
-    Fix24: stuck-on-route handling: obstacle-steering unstick, wider-margin
-           replanning after repeated stalls, and a [Stuck] log line that names
-           the object blocking the character (so we can see what it is).
-    Fix23: four-direction (N/S/E/W) approach scoring; on a route that ends
-           short, the next-best side is tried; failed-goal list can no longer
-           lock out every approach point; elevated-sprout field route runs
-           earlier; log panel trims old lines.
-    Fix22: field-route fallback with last-mile direct approach for elevated
-           sprouts, fixed failed-goal exclusion return (was always nil),
-           vertical tolerance for "reached" check. (Fix21 pathfinding intact.)
+   
 ]]
 
 --==================================================
