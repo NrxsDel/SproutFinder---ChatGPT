@@ -1,10 +1,4 @@
-=== SPROUT FINDER DIAGNOSTIC ===
-loadstring: function
-HttpGet: function
-HTTP success: true
-Response type: string
-Response length: 130998
-First 100 characters: --[[
+--[[
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Androi
