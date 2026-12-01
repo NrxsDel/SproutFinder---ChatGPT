@@ -91,7 +91,13 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix33"
+local SCRIPT_VERSION = "Fix35"
+-- Fix35 changes:
+--   * Native Path objects are only inspected as Roblox Path Instances; the
+--     synthetic .chained descriptor is recognized only on Lua tables.
+--   * Stuck-memory merging, route proximity, travelled distance, and bypass
+--     candidate exclusion use full 3D geometry instead of flattening Y.
+--   * The stuck-memory lifetime and per-target scope remain unchanged.
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -1786,10 +1792,11 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         end)
         if connected and connection then table.insert(blockedConnections, connection) end
     end
-    -- A native Roblox Path is an Instance; indexing an unknown property such as
-    -- .chained throws "chained is not a valid member of Path". Only our
-    -- synthetic chained-route descriptor is a Lua table.
-    if type(pathObject) == "table" and pathObject.chained == true then
+    -- Native Roblox Path objects are Instances and do not expose .chained.
+    -- Only our own synthetic chained-route descriptor is a Lua table.
+    local isChainedDescriptor = type(pathObject) == "table"
+        and rawget(pathObject, "chained") == true
+    if isChainedDescriptor then
         for _, segment in ipairs(pathObject.segments or {}) do
             watchPath(segment.path, segment.offset)
         end
@@ -2133,7 +2140,8 @@ end
 
 local function rememberStuck(stuckPoints, pos)
     for _, s in ipairs(stuckPoints) do
-        if flatDistance(s.pos, pos) < STUCK_MERGE_RADIUS then
+        -- Stalls on different elevations are different failures; compare full 3D distance.
+        if (s.pos - pos).Magnitude < STUCK_MERGE_RADIUS then
             s.count += 1
             s.pos = (s.pos + pos) / 2
             s.time = os.clock()
@@ -2146,13 +2154,13 @@ local function rememberStuck(stuckPoints, pos)
     return s
 end
 
-local function flatSegmentDistance(p, a, b)
-    local ab = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
-    local ap = Vector3.new(p.X - a.X, 0, p.Z - a.Z)
+local function segmentDistance3D(p, a, b)
+    local ab = b - a
+    local ap = p - a
     local len2 = ab:Dot(ab)
     local t = len2 > 0 and math.clamp(ap:Dot(ab) / len2, 0, 1) or 0
-    local closest = Vector3.new(a.X, 0, a.Z) + ab * t
-    return (Vector3.new(p.X, 0, p.Z) - closest).Magnitude, t * math.sqrt(len2)
+    local closest = a + ab * t
+    return (p - closest).Magnitude, t * math.sqrt(len2)
 end
 
 -- Returns the most-repeated remembered stall that this route runs through.
@@ -2163,12 +2171,12 @@ local function routeNearStuck(wps, stuckPoints)
     for i = 2, #wps do
         local a, b = wps[i - 1].Position, wps[i].Position
         for _, s in ipairs(stuckPoints) do
-            local dist, along = flatSegmentDistance(s.pos, a, b)
+            local dist, along = segmentDistance3D(s.pos, a, b)
             if dist < STUCK_AVOID_RADIUS and travelled + along > 3 then
                 if not worst or s.count > worst.count then worst = s end
             end
         end
-        travelled += flatDistance(a, b)
+        travelled += (b - a).Magnitude
     end
     return worst
 end
@@ -2184,7 +2192,7 @@ local function bypassPoint(stuck, towardPos, side, target, char, refYs, params, 
         stuck.pos + perp * STUCK_BYPASS_OFFSET + t * 3, target, char, refYs, params)
     if not g then return nil end
     for _, s in ipairs(stuckPoints) do
-        if s ~= stuck and flatDistance(s.pos, g) < STUCK_AVOID_RADIUS + 1 then return nil end
+        if s ~= stuck and (s.pos - g).Magnitude < STUCK_AVOID_RADIUS + 1 then return nil end
     end
     return g
 end
