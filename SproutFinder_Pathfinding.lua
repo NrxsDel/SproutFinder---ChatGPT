@@ -1786,7 +1786,10 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         end)
         if connected and connection then table.insert(blockedConnections, connection) end
     end
-    if pathObject and pathObject.chained then
+    -- A native Roblox Path is an Instance; indexing an unknown property such as
+    -- .chained throws "chained is not a valid member of Path". Only our
+    -- synthetic chained-route descriptor is a Lua table.
+    if type(pathObject) == "table" and pathObject.chained == true then
         for _, segment in ipairs(pathObject.segments or {}) do
             watchPath(segment.path, segment.offset)
         end
