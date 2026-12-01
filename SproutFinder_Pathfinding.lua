@@ -91,13 +91,13 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix35"
--- Fix35 changes:
---   * Native Path objects are only inspected as Roblox Path Instances; the
---     synthetic .chained descriptor is recognized only on Lua tables.
---   * Stuck-memory merging, route proximity, travelled distance, and bypass
---     candidate exclusion use full 3D geometry instead of flattening Y.
---   * The stuck-memory lifetime and per-target scope remain unchanged.
+local SCRIPT_VERSION = "Fix36"
+-- Fix36 changes:
+--   * Stuck locations persist in a PlaceId-specific JSON file across targets
+--     and script restarts (30-day record lifetime, maximum 64 locations).
+--   * Temporary PathfindingModifier stuck zones retain their separate 90-second
+--     lifetime and are still cleared when the active target changes.
+--   * Existing 3D merge, route avoidance, bypass, and movement behavior is kept.
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -2075,7 +2075,104 @@ end
 local STUCK_MERGE_RADIUS = 8
 local STUCK_AVOID_RADIUS = 5
 local STUCK_BYPASS_OFFSET = 10
-local STUCK_MEMORY_SECONDS = 90
+
+-- Persistent stall memory is shared spatially by every target in this PlaceId.
+-- targetKey is diagnostic metadata only; it does not filter route avoidance.
+-- Keep this subsystem in one namespace to avoid adding many Luau top-level locals.
+local StuckMemory = {
+    persistentSeconds = 30 * 24 * 60 * 60,
+    blockerSeconds = 90,
+    maxPoints = 64,
+    fileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".json",
+    points = {},
+}
+
+function StuckMemory.isFiniteNumber(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+function StuckMemory.getTargetKey(target)
+    if not target then return "Unknown" end
+    local name, field, kind = "Unknown", "Unknown", "Unknown"
+    pcall(function() name = target.Name end)
+    pcall(function() field = getSproutField(target.Position) end)
+    pcall(function() kind = getSproutType(target) end)
+    return tostring(kind) .. "|" .. tostring(field) .. "|" .. tostring(name)
+end
+
+function StuckMemory.save(points)
+    if type(writefileFunction) ~= "function" then return false end
+    local records = {}
+    local first = math.max(1, #points - StuckMemory.maxPoints + 1)
+    for i = first, #points do
+        local point = points[i]
+        if point and typeof(point.pos) == "Vector3"
+            and StuckMemory.isFiniteNumber(point.time)
+            and StuckMemory.isFiniteNumber(point.count) then
+            table.insert(records, {
+                x = point.pos.X, y = point.pos.Y, z = point.pos.Z,
+                count = math.clamp(math.floor(point.count), 1, 1000000),
+                time = point.time,
+                targetKey = type(point.targetKey) == "string" and point.targetKey or "Unknown",
+            })
+        end
+    end
+    local payload = {
+        version = 1,
+        placeId = PlaceId,
+        savedAt = os.time(),
+        points = records,
+    }
+    local ok, err = pcall(function()
+        writefileFunction(StuckMemory.fileName, HttpService:JSONEncode(payload))
+    end)
+    if not ok then warn("[Stuck Memory] Save failed:", err) end
+    return ok
+end
+
+function StuckMemory.load()
+    local points = {}
+    if type(isfileFunction) ~= "function" or type(readfileFunction) ~= "function" then
+        return points
+    end
+    local existsOk, exists = pcall(function()
+        return isfileFunction(StuckMemory.fileName) == true
+    end)
+    if not existsOk or not exists then return points end
+
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfileFunction(StuckMemory.fileName))
+    end)
+    if not ok or type(data) ~= "table" or data.version ~= 1
+        or data.placeId ~= PlaceId or type(data.points) ~= "table" then
+        return points
+    end
+
+    local now = os.time()
+    for _, record in ipairs(data.points) do
+        if #points >= StuckMemory.maxPoints then break end
+        if type(record) == "table"
+            and StuckMemory.isFiniteNumber(record.x)
+            and StuckMemory.isFiniteNumber(record.y)
+            and StuckMemory.isFiniteNumber(record.z)
+            and StuckMemory.isFiniteNumber(record.time)
+            and StuckMemory.isFiniteNumber(record.count)
+            and record.time <= now + 300
+            and now - record.time <= StuckMemory.persistentSeconds
+            and now >= record.time - 300 then
+            table.insert(points, {
+                pos = Vector3.new(record.x, record.y, record.z),
+                count = math.clamp(math.floor(record.count), 1, 1000000),
+                time = record.time,
+                targetKey = type(record.targetKey) == "string" and record.targetKey or "Unknown",
+            })
+        end
+    end
+    return points
+end
+
+StuckMemory.points = StuckMemory.load()
 
 local function clearStuckBlockers()
     if stuckZoneFolder then pcall(function() stuckZoneFolder:Destroy() end) end
@@ -2118,15 +2215,24 @@ local function addStuckBlocker(pos)
 end
 
 local function pruneStuckMemory(stuckPoints)
-    local now = os.clock()
+    local now = os.time()
+    local changed = false
     for i = #stuckPoints, 1, -1 do
-        if now - stuckPoints[i].time > STUCK_MEMORY_SECONDS then
+        local timestamp = stuckPoints[i].time
+        if not StuckMemory.isFiniteNumber(timestamp)
+            or timestamp > now + 300
+            or now - timestamp > StuckMemory.persistentSeconds then
             table.remove(stuckPoints, i)
+            changed = true
         end
     end
+    if changed then StuckMemory.save(stuckPoints) end
+
+    -- Blockers are temporary navigation instances, so their clock remains os.clock().
+    local clockNow = os.clock()
     if stuckZoneFolder then
         for _, part in ipairs(stuckZoneFolder:GetChildren()) do
-            if now - (part:GetAttribute("CreatedAt") or 0) > STUCK_MEMORY_SECONDS then
+            if clockNow - (part:GetAttribute("CreatedAt") or 0) > StuckMemory.blockerSeconds then
                 part:Destroy()
             end
         end
@@ -2138,19 +2244,24 @@ local function pruneStuckMemory(stuckPoints)
     end
 end
 
-local function rememberStuck(stuckPoints, pos)
+local function rememberStuck(stuckPoints, pos, target)
+    local now = os.time()
+    local targetKey = StuckMemory.getTargetKey(target)
     for _, s in ipairs(stuckPoints) do
         -- Stalls on different elevations are different failures; compare full 3D distance.
         if (s.pos - pos).Magnitude < STUCK_MERGE_RADIUS then
             s.count += 1
             s.pos = (s.pos + pos) / 2
-            s.time = os.clock()
+            s.time = now
+            s.targetKey = targetKey
+            StuckMemory.save(stuckPoints)
             return s
         end
     end
-    local s = {pos = pos, count = 1, time = os.clock()}
+    local s = {pos = pos, count = 1, time = now, targetKey = targetKey}
     table.insert(stuckPoints, s)
-    while #stuckPoints > 6 do table.remove(stuckPoints, 1) end
+    while #stuckPoints > StuckMemory.maxPoints do table.remove(stuckPoints, 1) end
+    StuckMemory.save(stuckPoints)
     return s
 end
 
@@ -2256,7 +2367,7 @@ local function startMovingTo(target)
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
             local wideMode = false -- plan with a bigger margin after repeated stalls
-            local stuckPoints = {} -- Fix31: where we got stuck on this target
+            local stuckPoints = StuckMemory.points -- Fix36: persistent, shared across targets and runs
             clearStuckBlockers()
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
@@ -2401,7 +2512,7 @@ local function startMovingTo(target)
                         if reason == "Jump failed" then
                             stuckStreak += 1
                             rememberFailed(goal)
-                            local jsp = rememberStuck(stuckPoints, root.Position)
+                            local jsp = rememberStuck(stuckPoints, root.Position, target)
                             if jsp.count >= 2 then addStuckBlocker(jsp.pos); task.wait(0.2) end
                             if stuckStreak >= 2 then wideMode = true end
                             task.wait(PATH_RETRY_DELAY)
@@ -2412,7 +2523,7 @@ local function startMovingTo(target)
 
                             -- Fix31: remember WHERE it happened; a repeat at the same spot
                             -- also drops a stuck zone the planner will route around.
-                            local sp = rememberStuck(stuckPoints, root.Position)
+                            local sp = rememberStuck(stuckPoints, root.Position, target)
                             if sp.count >= 2 then
                                 addStuckBlocker(sp.pos)
                                 task.wait(0.2) -- let the navigation mesh pick the zone up
