@@ -2,28 +2,6 @@
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
-
-    Fix33: navigation foundation refactor; native planner namespace + normalized route results.
-    Fix32: UI scope split to avoid Luau 200-local register limit. STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
-           so a replan can no longer walk the same route into the same spot:
-           routes that pass a remembered stall are replaced by a BYPASS route
-           (via a sideways waypoint), steering after a stall aims at that
-           bypass point, and a repeat stall at the same spot also drops a
-           client-side PathfindingModifier "stuck zone" the planner avoids.
-           Also an experimental client-side PathfindingLink pass for elevated
-           Sprouts (only after repeated failed approaches).
-           Disable with USE_STUCK_BLOCKERS / USE_CLIENT_LINKS = false.
-    Fix30: (1) with StreamingEnabled the client asks the engine to stream the
-           area around a far destination (and around each chained hop) before
-           planning, because client paths only see streamed-in geometry;
-           (2) walking agents get a Water cost so dry routes are preferred;
-           (3) a path request now WAITS for the one in-flight compute instead of
-           failing "ComputeBusy" (a single slow long-range compute used to make
-           every other attempt fail for up to 5 s).
-    Fix29: adds a wall-clock ComputeAsync timeout, single-flight path requests,
-           mapped Blocked events for chained routes, verified jump landings,
-           3D target movement checks, and the configured retry delay.
-   
 ]]
 
 --==================================================
@@ -91,10 +69,11 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix36"
--- Fix36 changes:
---   * Stuck locations persist in a PlaceId-specific JSON file across targets
---     and script restarts (30-day record lifetime, maximum 64 locations).
+local SCRIPT_VERSION = "Fix37"
+-- Fix37 changes:
+--   * Persistent stuck-location memory has no age-based expiry or point-count cap.
+--   * Records remain PlaceId-specific and survive target changes and script restarts.
+--   * Corrupted/invalid records and implausibly future-dated records are still rejected.
 --   * Temporary PathfindingModifier stuck zones retain their separate 90-second
 --     lifetime and are still cleared when the active target changes.
 --   * Existing 3D merge, route avoidance, bypass, and movement behavior is kept.
@@ -2080,9 +2059,9 @@ local STUCK_BYPASS_OFFSET = 10
 -- targetKey is diagnostic metadata only; it does not filter route avoidance.
 -- Keep this subsystem in one namespace to avoid adding many Luau top-level locals.
 local StuckMemory = {
-    persistentSeconds = 30 * 24 * 60 * 60,
+    -- Persistent records are intentionally retained indefinitely (no TTL or count cap).
+    -- This is separate from the short-lived in-world PathfindingModifier blockers.
     blockerSeconds = 90,
-    maxPoints = 64,
     fileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".json",
     points = {},
 }
@@ -2104,8 +2083,7 @@ end
 function StuckMemory.save(points)
     if type(writefileFunction) ~= "function" then return false end
     local records = {}
-    local first = math.max(1, #points - StuckMemory.maxPoints + 1)
-    for i = first, #points do
+    for i = 1, #points do
         local point = points[i]
         if point and typeof(point.pos) == "Vector3"
             and StuckMemory.isFiniteNumber(point.time)
@@ -2151,16 +2129,14 @@ function StuckMemory.load()
 
     local now = os.time()
     for _, record in ipairs(data.points) do
-        if #points >= StuckMemory.maxPoints then break end
         if type(record) == "table"
             and StuckMemory.isFiniteNumber(record.x)
             and StuckMemory.isFiniteNumber(record.y)
             and StuckMemory.isFiniteNumber(record.z)
             and StuckMemory.isFiniteNumber(record.time)
             and StuckMemory.isFiniteNumber(record.count)
-            and record.time <= now + 300
-            and now - record.time <= StuckMemory.persistentSeconds
-            and now >= record.time - 300 then
+            -- Reject timestamps too far in the future, but never expire old records.
+            and record.time <= now + 300 then
             table.insert(points, {
                 pos = Vector3.new(record.x, record.y, record.z),
                 count = math.clamp(math.floor(record.count), 1, 1000000),
@@ -2220,8 +2196,8 @@ local function pruneStuckMemory(stuckPoints)
     for i = #stuckPoints, 1, -1 do
         local timestamp = stuckPoints[i].time
         if not StuckMemory.isFiniteNumber(timestamp)
-            or timestamp > now + 300
-            or now - timestamp > StuckMemory.persistentSeconds then
+            or timestamp > now + 300 then
+            -- Keep every valid historical location; remove only invalid/future data.
             table.remove(stuckPoints, i)
             changed = true
         end
@@ -2260,7 +2236,6 @@ local function rememberStuck(stuckPoints, pos, target)
     end
     local s = {pos = pos, count = 1, time = now, targetKey = targetKey}
     table.insert(stuckPoints, s)
-    while #stuckPoints > StuckMemory.maxPoints do table.remove(stuckPoints, 1) end
     StuckMemory.save(stuckPoints)
     return s
 end
@@ -2367,7 +2342,7 @@ local function startMovingTo(target)
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
             local wideMode = false -- plan with a bigger margin after repeated stalls
-            local stuckPoints = StuckMemory.points -- Fix36: persistent, shared across targets and runs
+            local stuckPoints = StuckMemory.points -- Fix37: persistent, shared across targets and runs
             clearStuckBlockers()
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
