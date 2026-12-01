@@ -3,6 +3,7 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
+    Fix33: navigation foundation refactor; native planner namespace + normalized route results.
     Fix32: UI scope split to avoid Luau 200-local register limit. STUCK MEMORY. Stalls are remembered by LOCATION (not just by goal),
            so a replan can no longer walk the same route into the same spot:
            routes that pass a remembered stall are replaced by a BYPASS route
@@ -90,7 +91,7 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix32"
+local SCRIPT_VERSION = "Fix33"
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -129,6 +130,44 @@ local DIRECT_APPROACH_TIMEOUT  = 3.0   -- seconds before giving up
 local DIRECT_ARRIVE_RADIUS     = 3     -- horizontal studs to consider "at sprout"
 local DIRECT_ARRIVE_VERTICAL   = 2.5   -- vertical studs to consider "at sprout"
 local ELEVATED_THRESHOLD       = 5     -- sprout is "elevated" if this far above ground
+
+--==================================================
+-- NAVIGATION MODULE REGISTRY (Fix33 foundation)
+--==================================================
+-- Keep this script self-contained for Delta. New navigation systems are
+-- attached to these namespaces instead of adding many top-level locals.
+local Navigation = {
+    Character = {},
+    Sensor = {},
+    Spatial = {},
+    Transitions = {},
+    Native = {},
+    Voxel = {},
+    Movement = {},
+    Recovery = {},
+    Performance = {},
+    State = {generation = 0, activeTarget = nil, lastResult = nil},
+}
+
+-- Shared result contract for native and future custom planners. The legacy
+-- multi-return planner is adapted here so its behavior can be preserved.
+Navigation.Result = {}
+function Navigation.Result.fromLegacy(path, waypoints, reason, goal, tried, routeType)
+    local success = path ~= nil and type(waypoints) == "table" and #waypoints >= 2
+    local normalizedReason = nil
+    if not success then normalizedReason = reason end
+    return {
+        status = success and "Success" or "Failed",
+        planner = "Native",
+        path = path,
+        waypoints = waypoints,
+        reason = normalizedReason,
+        destination = goal,
+        tried = tried,
+        routeType = routeType,
+        searchId = Navigation.State.generation,
+    }
+end
 
 --==================================================
 -- NOTIFICATIONS / EXECUTOR FILE FUNCTIONS
@@ -880,7 +919,7 @@ end
 -- Bound how long the follower waits and keep one in-flight engine request.
 -- ComputeAsync cannot be cancelled through the public API; a late result is discarded.
 local activePathCompute = nil
-local function computePath(s, g, settings)
+function Navigation.Native.computePath(s, g, settings)
     if activePathCompute then
         local busy = activePathCompute
         -- Wait for the running request to finish (its result is discarded, but
@@ -1012,7 +1051,7 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
         if dist <= CHAIN_HOP_DISTANCES[1] + 5 then
             for _, agent in ipairs(agents) do
                 if overBudget() then break end
-                local p = computePath(current, goalPoint, agent)
+                local p = Navigation.Native.computePath(current, goalPoint, agent)
                 if p then
                     append(p, p:GetWaypoints())
                     return {waypoints = merged, segments = segments, complete = true}
@@ -1036,7 +1075,7 @@ local function buildChainedRoute(root, target, goalPoint, char, params, overBudg
                 if sub then
                     for _, agent in ipairs(agents) do
                         if overBudget() then break end
-                        local p = computePath(current, sub, agent)
+                        local p = Navigation.Native.computePath(current, sub, agent)
                         if p then
                             local w = p:GetWaypoints()
                             if flatDistance(current, w[#w].Position) >= 1 then
@@ -1115,7 +1154,7 @@ local function tryClientLinkRoute(root, target, groundNear, params)
         for k, v in pairs(STRICT_AGENT) do settings[k] = v end
         settings.Costs = {Water = 20, [LINK_LABEL] = 1}
 
-        local p, perr = computePath(root.Position, top, settings)
+        local p, perr = Navigation.Native.computePath(root.Position, top, settings)
         if not p then
             print("[Sprout Link " .. SCRIPT_VERSION .. "] no route through link (" .. tostring(perr) .. ")")
             return
@@ -1256,7 +1295,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
         for _, side in ipairs(sides) do
             if successes >= CARDINAL_SUCCESS_LIMIT or overBudget() then break end
             if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-            local p, err = computePath(root.Position, side.pos, primary)
+            local p, err = Navigation.Native.computePath(root.Position, side.pos, primary)
             if p then
                 successes += 1
                 local w = p:GetWaypoints()
@@ -1303,7 +1342,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
     for i = 1, #grounded do
         if succ >= BEST_OF_PATHS or overBudget() then break end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-        local p, err = computePath(root.Position, grounded[i], primary)
+        local p, err = Navigation.Native.computePath(root.Position, grounded[i], primary)
         if p then
             local w = p:GetWaypoints(); local c = pathLength(w); succ += 1
             if c < bcost then best, bwp, bcost, bgoal = p, w, c, grounded[i] end
@@ -1327,7 +1366,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
             for _, pass in ipairs(passes) do
                 if overBudget() then break end
                 if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-                local p, err = computePath(root.Position, groundNear, pass[2])
+                local p, err = Navigation.Native.computePath(root.Position, groundNear, pass[2])
                 if p then
                     if DEBUG_PATHING then
                         print("[Sprout Path " .. SCRIPT_VERSION .. "] field route via " .. pass[1])
@@ -1345,7 +1384,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
         if overBudget() then return failure("Timeout") end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-        local p, err = computePath(root.Position, grounded[i], RELAXED_AGENT)
+        local p, err = Navigation.Native.computePath(root.Position, grounded[i], RELAXED_AGENT)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
         record("thin:" .. tostring(err))
     end
@@ -1354,7 +1393,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
     for i = 1, math.min(RELAXED_ATTEMPTS, #grounded) do
         if overBudget() then return failure("Timeout") end
         if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-        local p, err = computePath(root.Position, grounded[i], TINY_AGENT)
+        local p, err = Navigation.Native.computePath(root.Position, grounded[i], TINY_AGENT)
         if p then return p, p:GetWaypoints(), nil, grounded[i] end
         record("tiny:" .. tostring(err))
     end
@@ -1370,7 +1409,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
         if sg then
             for _, pass in ipairs(passes) do
                 if overBudget() then return failure("Timeout") end
-                local p, err = computePath(root.Position, sg, pass[2])
+                local p, err = Navigation.Native.computePath(root.Position, sg, pass[2])
                 if p then return p, p:GetWaypoints(), nil, nil end
                 record(string.format("chunk%d-%s:%s", chunkDist, pass[1], tostring(err)))
             end
@@ -1394,7 +1433,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
         for _, g in ipairs(goals) do
             if overBudget() then return failure("Timeout") end
             if not targetIsValid(target) then return nil, nil, "Target disappeared" end
-            local p, err = computePath(s[2], g[2], TINY_AGENT)
+            local p, err = Navigation.Native.computePath(s[2], g[2], TINY_AGENT)
             if p then
                 if DEBUG_PATHING then
                     print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1])
@@ -1410,7 +1449,7 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
     if flat.Magnitude > TARGET_REACHED_DISTANCE and not overBudget() then
         local pg = projectToGround(root.Position + flat.Unit * 12, target, char, refYs, params)
         if pg then
-            local p, err = computePath(root.Position, pg, TINY_AGENT)
+            local p, err = Navigation.Native.computePath(root.Position, pg, TINY_AGENT)
             if p then
                 if DEBUG_PATHING then print("[Sprout Path] using 12-stud hop route") end
                 return p, p:GetWaypoints(), nil, nil
@@ -1980,7 +2019,7 @@ local function runDiagnosis()
             end
         end
         local function tryPath(label, goal, agent)
-            local p, err = computePath(root.Position, goal, agent)
+            local p, err = Navigation.Native.computePath(root.Position, goal, agent)
             local success = p ~= nil
             local wp = success and #p:GetWaypoints() or 0
             sflog(success and "INFO" or "WARN",
@@ -2157,8 +2196,8 @@ local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, par
     local first = (stuck.count % 2 == 1) and 1 or -1
 
     local function planSegment(from, to)
-        local p = computePath(from, to, STRICT_AGENT)
-        if not p then p = computePath(from, to, RELAXED_AGENT) end
+        local p = Navigation.Native.computePath(from, to, STRICT_AGENT)
+        if not p then p = Navigation.Native.computePath(from, to, RELAXED_AGENT) end
         return p
     end
 
@@ -2227,9 +2266,16 @@ local function startMovingTo(target)
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
-                local path, wps, perr, goal, tried, routeType =
+                Navigation.State.generation = gen
+                Navigation.State.activeTarget = target
+                local navResult = Navigation.Result.fromLegacy(
                     findApproachPath(root, target, failedGoals, wideMode and WIDE_AGENT or nil,
                         {link = approachFails >= 2})
+                )
+                Navigation.State.lastResult = navResult
+                local path, wps, perr, goal, tried, routeType =
+                    navResult.path, navResult.waypoints, navResult.reason,
+                    navResult.destination, navResult.tried, navResult.routeType
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
 
