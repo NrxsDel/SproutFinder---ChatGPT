@@ -2,11 +2,6 @@
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
-
-    Fix38: confidence-weighted spatial learning, verified stall observations,
-           successful-traversal feedback, soft route penalties, scored bypasses,
-           failed-side tracking, batched/backup JSON persistence, and recovery backoff.
-
 ]]
 
 --==================================================
@@ -74,13 +69,12 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix38"
--- Fix38 changes:
---   * Unlimited persistent spatial memory with confidence and traversal feedback.
---   * Confidence-weighted route scoring, optional high-confidence bypasses, and
---     failed-side tracking rather than permanent forbidden zones.
---   * Verified stall detection, obstruction localization, batched JSON writes,
---     backup recovery, vertical-aware clustering, and bounded replan backoff.
+local SCRIPT_VERSION = "Fix39"
+-- Fix39 changes:
+--   * Separates failed-navigation memory and successful-route memory into folders.
+--   * Persists NoPath, Timeout, and failed-jump events independently of recovery outcome.
+--   * Stores confirmed successful journeys and route waypoint sequences.
+--   * Verifies directory/file persistence and migrates the legacy Fix38 stuck file.
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -213,6 +207,42 @@ end
 local isfileFunction = getExecutorFunction("isfile")
 local readfileFunction = getExecutorFunction("readfile")
 local writefileFunction = getExecutorFunction("writefile")
+local makefolderFunction = getExecutorFunction("makefolder")
+local isfolderFunction = getExecutorFunction("isfolder")
+
+-- Delta executor files are relative to its workspace. Keep settings at their
+-- legacy location, but isolate the two navigation-learning databases.
+local SF_ROOT = "SproutFinder"
+local FAILED_MEMORY_DIR = SF_ROOT .. "/Failed_Stuck_Memory"
+local SUCCESS_MEMORY_DIR = SF_ROOT .. "/Successful_Pathfinding"
+local function ensureFolder(path)
+    if type(makefolderFunction) ~= "function" then return false, "makefolder unavailable" end
+    local exists = false
+    if type(isfolderFunction) == "function" then
+        pcall(function() exists = isfolderFunction(path) == true end)
+    end
+    if exists then return true end
+    local ok, err = pcall(function() makefolderFunction(path) end)
+    if not ok then
+        -- Some executors throw when a folder already exists; verify before failing.
+        if type(isfolderFunction) == "function" then
+            local nowExists = false
+            pcall(function() nowExists = isfolderFunction(path) == true end)
+            if nowExists then return true end
+        end
+        return false, tostring(err)
+    end
+    return true
+end
+local function ensureMemoryFolders()
+    local rootOK, rootErr = ensureFolder(SF_ROOT)
+    if not rootOK then return false, rootErr end
+    local failedOK, failedErr = ensureFolder(FAILED_MEMORY_DIR)
+    if not failedOK then return false, failedErr end
+    local successOK, successErr = ensureFolder(SUCCESS_MEMORY_DIR)
+    if not successOK then return false, successErr end
+    return true
+end
 
 --==================================================
 -- FIELD EXCLUSIONS
@@ -846,6 +876,7 @@ local function canDirectApproach(sproutPos, rootPos, params)
 end
 
 local triggerJump
+local monitorAuxJump
 
 -- Fix22: drive the humanoid directly at the sprout (last-mile navigation)
 local function directApproach(sprout, params, gen)
@@ -854,13 +885,18 @@ local function directApproach(sprout, params, gen)
     local targetXZ = Vector3.new(sprout.Position.X, root.Position.Y, sprout.Position.Z)
     local startedAt = os.clock()
     local lastPos, lastProgressAt, lastJumpAt = root.Position, os.clock(), 0
+    local trace, lastTracePos = {root.Position}, root.Position
     while os.clock() - startedAt < DIRECT_APPROACH_TIMEOUT do
         if gen ~= movementGeneration or not isCurrentRun() then return false end
         if not targetIsValid(sprout) or not root.Parent or hum.Health <= 0 then return false end
         local pos = root.Position
         if flatDistance(pos, sprout.Position) <= DIRECT_ARRIVE_RADIUS
             and math.abs(pos.Y - sprout.Position.Y) <= DIRECT_ARRIVE_VERTICAL then
-            return true
+            if (pos-lastTracePos).Magnitude > 0.75 then table.insert(trace,pos) end
+            return true, trace
+        end
+        if (pos-lastTracePos).Magnitude > 1.5 then
+            table.insert(trace,pos); lastTracePos=pos
         end
         targetXZ = Vector3.new(sprout.Position.X, pos.Y, sprout.Position.Z)
         hum:MoveTo(targetXZ)
@@ -879,7 +915,8 @@ local function directApproach(sprout, params, gen)
                     and landing.Position.Y >= pos.Y - 7
                     and landing.Position.Y <= pos.Y + 3.5 then
                     lastJumpAt = os.clock()
-                    triggerJump(hum)
+                    if monitorAuxJump then monitorAuxJump(hum,root,sprout.Position,sprout,gen,"direct-approach")
+                    else triggerJump(hum) end
                 end
             end
         end
@@ -889,7 +926,7 @@ local function directApproach(sprout, params, gen)
         end
         task.wait(0.05)
     end
-    return false
+    return false, trace
 end
 
 -- Fix29: Roblox's public Path API does not expose CalculationSecondsTimeout.
@@ -1608,6 +1645,48 @@ triggerJump = function(hum)
     end)
     return ok
 end
+monitorAuxJump = function(hum,root,referencePos,target,gen,source)
+    local before=root.Position
+    if not triggerJump(hum) then
+        local memory=Navigation.StuckMemory
+        if memory and memory.recordEvent then memory.recordEvent("JumpNotTriggered",before,target,source) end
+        return false
+    end
+    task.spawn(function()
+        local sawAir=false
+        local deadline=os.clock()+JUMP_MAX_HOLD_TIME+JUMP_CONFIRM_TIMEOUT
+        while os.clock()<deadline and gen==movementGeneration and isCurrentRun()
+            and root.Parent and targetIsValid(target) do
+            local airborne=hum.FloorMaterial==Enum.Material.Air
+            if airborne then sawAir=true end
+            if sawAir and not airborne then break end
+            task.wait(0.05)
+        end
+        if gen~=movementGeneration or not root.Parent then return end
+        local memory=Navigation.StuckMemory
+        if not sawAir then
+            if memory and memory.recordEvent then memory.recordEvent("JumpNotTriggered",before,target,source .. ": no airborne state") end
+            return
+        end
+        if hum.FloorMaterial==Enum.Material.Air then
+            if memory and memory.recordEvent then
+                memory.recordEvent("JumpNoLanding",root.Position,target,source)
+                memory.recordEvent("JumpFailed",root.Position,target,source .. ": no landing")
+            end
+            if memory and memory.recordFailurePoint then memory.recordFailurePoint(root.Position,target,"jump") end
+            return
+        end
+        local after=root.Position
+        if (referencePos-before).Magnitude-(referencePos-after).Magnitude<JUMP_MIN_PROGRESS then
+            if memory and memory.recordEvent then
+                memory.recordEvent("JumpProgressFailed",after,target,source)
+                memory.recordEvent("JumpFailed",after,target,source .. ": no progress")
+            end
+            if memory and memory.recordFailurePoint then memory.recordFailurePoint(after,target,"jump") end
+        end
+    end)
+    return true
+end
 
 -- A steering direction is accepted only when the character-sized corridor is
 -- clear and the next samples have supporting ground. This avoids choosing a
@@ -1652,13 +1731,20 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
     local started = os.clock()
     local commitDir, commitUntil, side, sideUntil, heading = nil, 0, nil, 0, nil
     local lastPos, lastProg = root.Position, started
+    local trace, lastTracePos = {root.Position}, root.Position
 
     while os.clock() - started < duration do
         if gen ~= movementGeneration or not isCurrentRun() then return false end
         if not root.Parent or hum.Health <= 0 or not targetIsValid(target) then return false end
         local now = os.clock()
         local to = Vector3.new(goalPos.X - root.Position.X, 0, goalPos.Z - root.Position.Z)
-        if to.Magnitude <= 3 then return true end
+        if (root.Position-lastTracePos).Magnitude > 1.5 then
+            table.insert(trace,root.Position); lastTracePos=root.Position
+        end
+        if to.Magnitude <= 3 then
+            if (root.Position-lastTracePos).Magnitude > 0.75 then table.insert(trace,root.Position) end
+            return true, trace
+        end
         local toDir = to.Unit
         heading = heading or toDir
         if side and now > sideUntil then side = nil end
@@ -1690,11 +1776,12 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
         -- No safe corridor: do not issue a blind MoveTo into the obstacle.
         if not desired then
             movementStatus = "No safe steering lane; replanning"
-            return false
+            return false, trace
         end
 
         if jumpNow and hum.FloorMaterial ~= Enum.Material.Air then
-            triggerJump(hum)
+            if monitorAuxJump then monitorAuxJump(hum,root,goalPos,target,gen,"steering-obstacle")
+            else triggerJump(hum) end
         end
 
         heading = heading * 0.65 + desired * 0.35
@@ -1708,7 +1795,8 @@ local function steerToward(hum, root, goalPos, gen, target, duration)
             -- A recovery jump is permitted only when the forward obstacle is
             -- low, the upper body is clear, and there is ground beyond it.
             if safeJumpAhead(desired) and hum.FloorMaterial ~= Enum.Material.Air then
-                triggerJump(hum)
+                if monitorAuxJump then monitorAuxJump(hum,root,goalPos,target,gen,"steering-stall")
+                else triggerJump(hum) end
             end
             local sd = -(side or 1)
             side, sideUntil = sd, now + 2
@@ -1843,6 +1931,57 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
         return landing ~= nil and landing.Position.Y >= pos.Y - 7
             and landing.Position.Y <= pos.Y + 3.5
     end
+    local recoveryJumpPending = false
+    local function attemptRecoveryJump(wp, pos, source)
+        if recoveryJumpPending or not wp or hum.FloorMaterial == Enum.Material.Air then return false end
+        local before = pos
+        local issued = triggerJump(hum)
+        if not issued then
+            local memory = Navigation.StuckMemory
+            if memory and memory.recordEvent then
+                memory.recordEvent("JumpNotTriggered",pos,target,tostring(source or "recovery"))
+            end
+            return false
+        end
+        recoveryJumpPending = true
+        task.spawn(function()
+            local sawAir = false
+            local deadline = os.clock() + JUMP_MAX_HOLD_TIME + JUMP_CONFIRM_TIMEOUT
+            while os.clock() < deadline and gen == movementGeneration and isCurrentRun()
+                and root.Parent and targetIsValid(target) do
+                local airborne = hum.FloorMaterial == Enum.Material.Air
+                if airborne then sawAir = true end
+                if sawAir and not airborne then break end
+                task.wait(0.05)
+            end
+            recoveryJumpPending = false
+            if gen ~= movementGeneration or not root.Parent then return end
+            local memory = Navigation.StuckMemory
+            if not sawAir then
+                if memory and memory.recordEvent then
+                    memory.recordEvent("JumpNotTriggered",before,target,tostring(source or "recovery") .. ": no airborne state")
+                end
+                return
+            end
+            if hum.FloorMaterial == Enum.Material.Air then
+                if memory and memory.recordEvent then
+                    memory.recordEvent("JumpNoLanding",root.Position,target,tostring(source or "recovery"))
+                    memory.recordEvent("JumpFailed",root.Position,target,"recovery jump did not land")
+                end
+                return
+            end
+            local beforeDistance = (wp.Position-before).Magnitude
+            local afterDistance = (wp.Position-root.Position).Magnitude
+            if beforeDistance-afterDistance < JUMP_MIN_PROGRESS then
+                if memory and memory.recordEvent then
+                    memory.recordEvent("JumpProgressFailed",root.Position,target,tostring(source or "recovery"))
+                    memory.recordEvent("JumpFailed",root.Position,target,"landed without waypoint progress")
+                end
+                if memory and memory.recordFailurePoint then memory.recordFailurePoint(root.Position,target,"jump") end
+            end
+        end)
+        return true
+    end
 
     aim(2)
     while index <= #route do
@@ -1931,7 +2070,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                 local pr = tw.Unit * 3
                 local lo = workspace:Raycast(pos + Vector3.new(0, -1.5, 0), pr, params)
                 local hi = workspace:Raycast(pos + Vector3.new(0, 1.5, 0), pr, params)
-                if lo and not hi and safeRecoveryJump(wp, pos) then triggerJump(hum) end
+                if lo and not hi and safeRecoveryJump(wp, pos) then attemptRecoveryJump(wp, pos, "obstacle-ahead") end
             end
         end
 
@@ -1961,7 +2100,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                 return finish(false, "Stuck at waypoint")
             elseif stalled >= 1.2 and tier < 2 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 2
-                if safeRecoveryJump(wp, pos) and groundedNow then triggerJump(hum) end
+                if safeRecoveryJump(wp, pos) and groundedNow then attemptRecoveryJump(wp, pos, "stall-recovery") end
                 local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
                 if tw.Magnitude > 0.1 then
                     local dir = tw.Unit
@@ -1972,7 +2111,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                 end
             elseif stalled >= 0.6 and tier < 1 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 1
-                if safeRecoveryJump(wp, pos) and groundedNow then triggerJump(hum) end
+                if safeRecoveryJump(wp, pos) and groundedNow then attemptRecoveryJump(wp, pos, "stall-recovery") end
             end
         end
         task.wait()
@@ -2002,6 +2141,13 @@ local function runDiagnosis()
                 "stuckMemory: records=%d highConfidence=%d avgConfidence=%.2f dirty=%s file=%s",
                 total, strong, total > 0 and confidenceSum / total or 0,
                 tostring(memorySystem.dirty), memorySystem.fileName))
+            sflog("INFO", string.format("failedEvents=%d storage=%s",
+                #(memorySystem.events or {}), tostring(memorySystem.storageStatus or "see load/save logs")))
+        end
+        local successful = Navigation.SuccessfulRoutes
+        if successful then
+            sflog("INFO", string.format("successfulRoutes=%d load=%s save=%s file=%s",
+                #successful.routes, tostring(successful.loadStatus), tostring(successful.saveStatus), successful.fileName))
         end
         local root, hum = getRoot(), getHumanoid()
         if not root or not hum then sflog("WARN", "No character available"); return end
@@ -2091,9 +2237,11 @@ local STUCK_BYPASS_OFFSET = 10
 
 -- Records never expire. Their influence decays with age and successful traversal.
 local StuckMemory = {
-    fileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".json",
-    backupFileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".bak.json",
-    saveDelay = 2.5, dirty = false, saveScheduled = false, points = {},
+    fileName = FAILED_MEMORY_DIR .. "/StuckMemory_" .. tostring(PlaceId) .. ".json",
+    backupFileName = FAILED_MEMORY_DIR .. "/StuckMemory_" .. tostring(PlaceId) .. ".bak",
+    legacyFileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".json",
+    legacyBackupFileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".bak.json",
+    saveDelay = 2.5, dirty = false, saveScheduled = false, points = {}, events = {},
     index = {}, cellSizeXZ = 32, cellSizeY = 16,
 }
 Navigation.StuckMemory = StuckMemory
@@ -2180,14 +2328,32 @@ function StuckMemory.encode(points)
             })
         end
     end
-    return HttpService:JSONEncode({version=2,placeId=PlaceId,savedAt=os.time(),points=records})
+    local events = {}
+    for i = 1, #(StuckMemory.events or {}) do
+        local event = StuckMemory.events[i]
+        if type(event) == "table" and typeof(event.pos) == "Vector3" then
+            table.insert(events, {kind=tostring(event.kind or "NavigationFailure"),
+                x=event.pos.X,y=event.pos.Y,z=event.pos.Z,
+                tx=tonumber(event.tx) or 0,ty=tonumber(event.ty) or 0,tz=tonumber(event.tz) or 0,
+                time=tonumber(event.time) or os.time(),count=math.clamp(math.floor(tonumber(event.count) or 1),1,1000000),
+                targetKey=tostring(event.targetKey or "Unknown"),detail=tostring(event.detail or "")})
+        end
+    end
+    return HttpService:JSONEncode({version=3,placeId=PlaceId,savedAt=os.time(),points=records,events=events})
 end
 function StuckMemory.flush()
     if not StuckMemory.dirty or type(writefileFunction) ~= "function" then return false end
+    local foldersOK, foldersErr = ensureMemoryFolders()
+    if not foldersOK then warn("[Stuck Memory] Folder creation failed:", foldersErr); return false end
     local okEncode, encoded = pcall(StuckMemory.encode, StuckMemory.points)
     if not okEncode then warn("[Stuck Memory] JSON encoding failed:",encoded); return false end
     local backupOK = pcall(function() writefileFunction(StuckMemory.backupFileName,encoded) end)
     local primaryOK, primaryErr = pcall(function() writefileFunction(StuckMemory.fileName,encoded) end)
+    if primaryOK and type(readfileFunction) == "function" then
+        local verifyOK, verifyData = pcall(function() return readfileFunction(StuckMemory.fileName) end)
+        primaryOK = verifyOK and verifyData == encoded
+        if not primaryOK then primaryErr = "read-back verification failed" end
+    end
     if primaryOK then
         StuckMemory.dirty=false
         if not backupOK then warn("[Stuck Memory] Backup write failed; primary saved") end
@@ -2224,7 +2390,7 @@ function StuckMemory.decodeFile(fileName)
     if not existsOK or not exists then return nil,"Missing" end
     local ok,data=pcall(function() return HttpService:JSONDecode(readfileFunction(fileName)) end)
     if not ok then return nil,"Invalid JSON" end
-    if type(data)~="table" or (data.version~=1 and data.version~=2)
+    if type(data)~="table" or (data.version~=1 and data.version~=2 and data.version~=3)
         or data.placeId~=PlaceId or type(data.points)~="table" then return nil,"Invalid schema or PlaceId" end
     return data
 end
@@ -2236,10 +2402,17 @@ function StuckMemory.load()
             data=backup
             warn("[Stuck Memory] Primary unavailable ("..tostring(why).."); recovered from backup")
         else
-            if why ~= "Missing" or backupWhy ~= "Missing" then
-                warn("[Stuck Memory] Primary/backup recovery unavailable; starting with an empty session memory")
+            -- One-time compatibility migration from the Fix36-Fix38 root files.
+            local legacy, legacyWhy = StuckMemory.decodeFile(StuckMemory.legacyFileName)
+            if not legacy then legacy = StuckMemory.decodeFile(StuckMemory.legacyBackupFileName) end
+            if legacy then
+                data = legacy
+                warn("[Stuck Memory] Loaded legacy memory; it will migrate to the new folder on save")
+                StuckMemory.dirty = true
+            elseif why ~= "Missing" or backupWhy ~= "Missing" or legacyWhy ~= "Missing" then
+                warn("[Stuck Memory] Existing memory could not be decoded; preserved source files and started session-only")
             end
-            return {}
+            if not data then return {} end
         end
     end
     local points,now={},os.time()
@@ -2270,10 +2443,247 @@ function StuckMemory.load()
             })
         end
     end
+    local events = {}
+    if type(data.events) == "table" then
+        for _, event in ipairs(data.events) do
+            if type(event) == "table" and StuckMemory.isFiniteNumber(event.x)
+                and StuckMemory.isFiniteNumber(event.y) and StuckMemory.isFiniteNumber(event.z)
+                and StuckMemory.isFiniteNumber(event.time) then
+                table.insert(events,{kind=tostring(event.kind or "NavigationFailure"),
+                    pos=Vector3.new(event.x,event.y,event.z),tx=tonumber(event.tx) or 0,
+                    ty=tonumber(event.ty) or 0,tz=tonumber(event.tz) or 0,time=event.time,
+                    count=math.clamp(math.floor(tonumber(event.count) or 1),1,1000000),
+                    targetKey=tostring(event.targetKey or "Unknown"),detail=tostring(event.detail or "")})
+            end
+        end
+    end
+    StuckMemory.events = events
     return points
 end
+local memoryFoldersReady, memoryFolderError = ensureMemoryFolders()
+StuckMemory.storageStatus = memoryFoldersReady and "Folders ready" or ("Folder creation unavailable: " .. tostring(memoryFolderError))
+if not memoryFoldersReady then warn("[Sprout Memory]", StuckMemory.storageStatus) end
 StuckMemory.points=StuckMemory.load()
 StuckMemory.rebuildIndex()
+if StuckMemory.dirty then StuckMemory.scheduleSave() end
+
+local SuccessfulRoutes = {
+    fileName = SUCCESS_MEMORY_DIR .. "/SuccessfulRoutes_" .. tostring(PlaceId) .. ".json",
+    backupFileName = SUCCESS_MEMORY_DIR .. "/SuccessfulRoutes_" .. tostring(PlaceId) .. ".bak",
+    routes = {}, dirty = false, saveScheduled = false, saveDelay = 3,
+}
+Navigation.SuccessfulRoutes = SuccessfulRoutes
+function SuccessfulRoutes.targetKey(target)
+    return StuckMemory.getTargetKey(target)
+end
+function SuccessfulRoutes.load()
+    if type(isfileFunction) ~= "function" or type(readfileFunction) ~= "function" then
+        SuccessfulRoutes.loadStatus = "File API unavailable"; return {}
+    end
+    local function read(name)
+        local exists = false
+        local okExists = pcall(function() exists = isfileFunction(name) == true end)
+        if not okExists or not exists then return nil, "Missing" end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfileFunction(name)) end)
+        if not ok or type(data) ~= "table" or data.version ~= 1 or data.placeId ~= PlaceId
+            or type(data.routes) ~= "table" then return nil, "Invalid JSON/schema" end
+        return data
+    end
+    local data, why = read(SuccessfulRoutes.fileName)
+    if not data then
+        local backup, backupWhy = read(SuccessfulRoutes.backupFileName)
+        if backup then data = backup; SuccessfulRoutes.loadStatus = "Recovered backup"
+        else SuccessfulRoutes.loadStatus = (why == "Missing" and backupWhy == "Missing")
+            and "No saved routes yet" or "Load failed; source preserved"; return {} end
+    else SuccessfulRoutes.loadStatus = "Loaded" end
+    local routes = {}
+    for _, route in ipairs(data.routes) do
+        if type(route) == "table" and type(route.points) == "table" and #route.points >= 2
+            and type(route.targetKey) == "string" then
+            local points, jumpIndices = {}, {}
+            for index, point in ipairs(route.points) do
+                if type(point) == "table" and StuckMemory.isFiniteNumber(point.x)
+                    and StuckMemory.isFiniteNumber(point.y) and StuckMemory.isFiniteNumber(point.z) then
+                    table.insert(points, Vector3.new(point.x,point.y,point.z))
+                    if point.jump == true then table.insert(jumpIndices, #points) end
+                end
+            end
+            if #points >= 2 then
+                table.insert(routes,{targetKey=route.targetKey,target=Vector3.new(
+                    tonumber(route.tx) or points[#points].X,tonumber(route.ty) or points[#points].Y,
+                    tonumber(route.tz) or points[#points].Z),points=points,
+                    distance=tonumber(route.distance) or 0,jumpIndices=jumpIndices,
+                    successes=math.max(1,tonumber(route.successes) or 1),
+                    time=tonumber(route.time) or 0,routeType=tostring(route.routeType or "unknown")})
+            end
+        end
+    end
+    return routes
+end
+function SuccessfulRoutes.encode()
+    local out = {}
+    for _, route in ipairs(SuccessfulRoutes.routes) do
+        local points = {}
+        for index, pos in ipairs(route.points or {}) do
+            if typeof(pos) == "Vector3" then
+                local isJump = false
+                for _, jumpIndex in ipairs(route.jumpIndices or {}) do
+                    if jumpIndex == index then isJump = true; break end
+                end
+                table.insert(points,{x=pos.X,y=pos.Y,z=pos.Z,jump=isJump})
+            end
+        end
+        if #points >= 2 then table.insert(out,{targetKey=route.targetKey,tx=route.target.X,
+            ty=route.target.Y,tz=route.target.Z,points=points,distance=route.distance,
+            successes=route.successes,time=route.time,routeType=route.routeType}) end
+    end
+    return HttpService:JSONEncode({version=1,placeId=PlaceId,savedAt=os.time(),routes=out})
+end
+function SuccessfulRoutes.flush()
+    if not SuccessfulRoutes.dirty or type(writefileFunction) ~= "function" then return false end
+    local foldersOK, folderErr = ensureMemoryFolders()
+    if not foldersOK then warn("[Successful Routes] Folder creation failed:",folderErr); return false end
+    local okEncode, encoded = pcall(SuccessfulRoutes.encode)
+    if not okEncode then warn("[Successful Routes] Encode failed:",encoded); return false end
+    pcall(function() writefileFunction(SuccessfulRoutes.backupFileName,encoded) end)
+    local ok, err = pcall(function() writefileFunction(SuccessfulRoutes.fileName,encoded) end)
+    if ok and type(readfileFunction) == "function" then
+        local verifyOK, verify = pcall(function() return readfileFunction(SuccessfulRoutes.fileName) end)
+        ok = verifyOK and verify == encoded
+        if not ok then err = "read-back verification failed" end
+    end
+    if ok then SuccessfulRoutes.dirty=false; SuccessfulRoutes.saveStatus="Saved"; return true end
+    SuccessfulRoutes.saveStatus="Save failed"; warn("[Successful Routes] Save failed:",err)
+    if not SuccessfulRoutes.saveScheduled then
+        SuccessfulRoutes.saveScheduled=true
+        task.delay(5,function()
+            SuccessfulRoutes.saveScheduled=false
+            if SuccessfulRoutes.dirty then SuccessfulRoutes.flush() end
+        end)
+    end
+    return false
+end
+function SuccessfulRoutes.scheduleSave()
+    SuccessfulRoutes.dirty=true
+    if SuccessfulRoutes.saveScheduled then return end
+    SuccessfulRoutes.saveScheduled=true
+    task.delay(SuccessfulRoutes.saveDelay,function()
+        SuccessfulRoutes.saveScheduled=false
+        if SuccessfulRoutes.dirty then SuccessfulRoutes.flush() end
+    end)
+end
+function SuccessfulRoutes.record(target, startPos, waypointList, routeType)
+    if not targetIsValid(target) or typeof(startPos) ~= "Vector3" then return false end
+    local points, jumpIndices = {startPos}, {}
+    for _, wp in ipairs(waypointList or {}) do
+        local pos = typeof(wp) == "Vector3" and wp or (type(wp) == "table" and wp.Position)
+        if typeof(pos) == "Vector3" and (pos-points[#points]).Magnitude > 0.5 then
+            table.insert(points,pos)
+            if type(wp) == "table" and wp.Action == Enum.PathWaypointAction.Jump then
+                table.insert(jumpIndices,#points)
+            end
+        end
+    end
+    local targetPos = target.Position
+    if (targetPos-points[#points]).Magnitude > 0.5 then table.insert(points,targetPos) end
+    if #points < 2 then return false end
+    local distance = 0
+    for i=2,#points do distance += (points[i]-points[i-1]).Magnitude end
+    local key = SuccessfulRoutes.targetKey(target)
+    local best
+    for _, saved in ipairs(SuccessfulRoutes.routes) do
+        if saved.targetKey == key and (saved.target-targetPos).Magnitude <= 18 then
+            best=saved; break
+        end
+    end
+    if best then
+        best.points=points; best.jumpIndices=jumpIndices; best.target=targetPos; best.distance=distance
+        best.successes=math.min(1000000,(best.successes or 1)+1)
+        best.time=os.time(); best.routeType=tostring(routeType or "unknown")
+    else
+        table.insert(SuccessfulRoutes.routes,{targetKey=key,target=targetPos,points=points,jumpIndices=jumpIndices,
+            distance=distance,successes=1,time=os.time(),routeType=tostring(routeType or "unknown")})
+    end
+    SuccessfulRoutes.scheduleSave()
+    return true
+end
+SuccessfulRoutes.routes = SuccessfulRoutes.load()
+
+-- Build a reusable suffix of a previously successful route. It is accepted only
+-- when the target is still nearby, the player is close to the saved corridor,
+-- every segment is short enough, and current raycasts find no obvious blocker.
+function SuccessfulRoutes.findCandidate(root, target, params)
+    if not root or not targetIsValid(target) then return nil end
+    local key, targetPos = SuccessfulRoutes.targetKey(target), target.Position
+    local best, bestCost
+    for _, saved in ipairs(SuccessfulRoutes.routes) do
+        if saved.targetKey == key and (saved.target-targetPos).Magnitude <= 18 then
+            local nearestIndex, nearestDistance = nil, math.huge
+            for i, point in ipairs(saved.points) do
+                local d = (point-root.Position).Magnitude
+                if d < nearestDistance then nearestIndex, nearestDistance = i, d end
+            end
+            if nearestIndex and nearestDistance <= 12 then
+                local candidate = {{Position=root.Position,Action=Enum.PathWaypointAction.Walk}}
+                local jumpSet = {}
+                for _, index in ipairs(saved.jumpIndices or {}) do jumpSet[index]=true end
+                for i=nearestIndex+1,#saved.points do
+                    table.insert(candidate,{Position=saved.points[i],
+                        Action=jumpSet[i] and Enum.PathWaypointAction.Jump or Enum.PathWaypointAction.Walk})
+                end
+                if #candidate < 2 or (candidate[#candidate].Position-targetPos).Magnitude > 18 then
+                    candidate=nil
+                end
+                if candidate then
+                    candidate[#candidate].Position=targetPos
+                    local valid, cost = true, 0
+                    for i=2,#candidate do
+                        local a,b=candidate[i-1].Position,candidate[i].Position
+                        local delta=b-a
+                        if delta.Magnitude > 45 then valid=false; break end
+                        cost += delta.Magnitude
+                        if delta.Magnitude > 1 then
+                            local hit=workspace:Raycast(a+Vector3.new(0,1.5,0),delta,params)
+                            if hit and hit.Distance < delta.Magnitude-1 then valid=false; break end
+                        end
+                    end
+                    if valid and (not bestCost or cost < bestCost) then
+                        best,bestCost=candidate,cost
+                    end
+                end
+            end
+        end
+    end
+    return best,bestCost
+end
+
+-- Every NoPath/Timeout/failed-jump is retained as an event, even if a fallback
+-- subsequently reaches the sprout. Duplicate callbacks in the same short retry
+-- burst coalesce into a count instead of flooding the file.
+function StuckMemory.recordEvent(kind, pos, target, detail)
+    if typeof(pos) ~= "Vector3" then return nil end
+    local now = os.time()
+    local targetPos = Vector3.zero
+    pcall(function() targetPos = target.Position end)
+    local key = StuckMemory.getTargetKey(target)
+    local existing
+    for i = #StuckMemory.events, math.max(1, #StuckMemory.events - 40), -1 do
+        local event = StuckMemory.events[i]
+        if event.kind == kind and event.targetKey == key and now - event.time <= 8
+            and (event.pos - pos).Magnitude <= 5 then existing = event; break end
+    end
+    if existing then
+        existing.count = math.min(1000000, (existing.count or 1) + 1)
+        existing.time = now
+        existing.detail = tostring(detail or existing.detail or "")
+    else
+        existing = {kind=tostring(kind),pos=pos,tx=targetPos.X,ty=targetPos.Y,tz=targetPos.Z,
+            time=now,count=1,targetKey=key,detail=tostring(detail or "")}
+        table.insert(StuckMemory.events, existing)
+    end
+    StuckMemory.scheduleSave()
+    return existing
+end
 function StuckMemory.penaltyAt(pos)
     if typeof(pos)~="Vector3" then return 0 end
     local total,now=0,os.time()
@@ -2381,7 +2791,7 @@ local function estimateStuckLocation(root,waypoint,params)
 end
 local function rememberStuck(stuckPoints,pos,target,observationKind)
     local now,targetKey=os.time(),StuckMemory.getTargetKey(target)
-    observationKind = observationKind == "jump" and "jump" or "stall"
+    observationKind = type(observationKind) == "string" and observationKind or "stall"
     local mergedPoint=nil
     StuckMemory.eachNearby(pos,function(point)
         local horizontal=Vector3.new(point.pos.X-pos.X,0,point.pos.Z-pos.Z).Magnitude
@@ -2392,7 +2802,7 @@ local function rememberStuck(stuckPoints,pos,target,observationKind)
             point.confidence=math.min(0.98,(point.confidence or 0.25)
                 + (observationKind == "jump" and 0.08 or 0.18))
             point.time=now; point.targetKey=targetKey
-            if observationKind == "stall" then point.observationKind = "stall" end
+            point.observationKind = observationKind
             mergedPoint=point
             return true
         end
@@ -2403,13 +2813,16 @@ local function rememberStuck(stuckPoints,pos,target,observationKind)
         return mergedPoint
     end
     local point={pos=pos,count=1,failures=1,successes=0,
-        confidence=observationKind == "jump" and 0.20 or 0.37,time=now,
+        confidence=(observationKind == "jump" and 0.20 or 0.30),time=now,
         lastSuccess=0,targetKey=targetKey,observationKind=observationKind,
         sideFailures={left={count=0,time=0},right={count=0,time=0}}}
     table.insert(stuckPoints,point)
     StuckMemory.rebuildIndex()
     StuckMemory.scheduleSave()
     return point
+end
+StuckMemory.recordFailurePoint = function(pos,target,kind)
+    return rememberStuck(StuckMemory.points,pos,target,kind or "stall")
 end
 
 local function segmentDistance3D(p, a, b)
@@ -2513,6 +2926,8 @@ local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, par
                 end
             end
         end
+        StuckMemory.recordBypassFailure(stuck, side)
+        StuckMemory.recordEvent("BypassFailed", root.Position, target, "side=" .. tostring(side))
     end
     return nil
 end
@@ -2557,6 +2972,7 @@ local function startMovingTo(target)
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
                 local tpp = target.Position
+                local routeStartPos = root.Position
                 Navigation.State.generation = gen
                 Navigation.State.activeTarget = target
                 local navResult = Navigation.Result.fromLegacy(
@@ -2569,6 +2985,52 @@ local function startMovingTo(target)
                     navResult.destination, navResult.tried, navResult.routeType
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
+
+                -- Record planner failures immediately, before any direct or learned-route
+                -- fallback can recover. A later successful arrival does not erase them.
+                local plannerFailureKind = nil
+                if not path then
+                    plannerFailureKind = tostring(perr or "PathFailure")
+                    if plannerFailureKind == "NoPath" then
+                        StuckMemory.recordEvent("NoPath", root.Position, target, plannerFailureKind)
+                        rememberStuck(stuckPoints, root.Position, target, "NoPath")
+                    elseif plannerFailureKind == "Timeout" or plannerFailureKind == "ComputeTimeout" then
+                        StuckMemory.recordEvent("Timeout", root.Position, target, plannerFailureKind)
+                        rememberStuck(stuckPoints, root.Position, target, "Timeout")
+                    else
+                        StuckMemory.recordEvent("PathFailure:" .. plannerFailureKind, root.Position, target, plannerFailureKind)
+                    end
+                end
+
+                -- Compare a validated learned route against the newly computed route.
+                -- A fresh route wins when shorter; saved routes are only reused when
+                -- they are currently valid and offer a lower distance estimate.
+                if path and wps and #wps >= 2 then
+                    local savedRoute, savedCost = SuccessfulRoutes.findCandidate(root,target,rayParams)
+                    if savedRoute then
+                        local freshCost = pathLength(wps)
+                            + (wps[#wps].Position-target.Position).Magnitude
+                        if freshCost + 1 < savedCost then
+                            print(string.format("[Sprout Path %s] fresh route is shorter (%.1f < saved %.1f)",
+                                SCRIPT_VERSION,freshCost,savedCost))
+                        else
+                            wps = savedRoute
+                            path = {learned=true} -- synthetic descriptor; no live Path.Blocked signal
+                            routeType = "learned-success"
+                            print(string.format("[Sprout Path %s] reused validated successful route (%.1f <= fresh %.1f)",
+                                SCRIPT_VERSION,savedCost,freshCost))
+                        end
+                    end
+                end
+
+                if not path then
+                    local savedRoute, savedCost = SuccessfulRoutes.findCandidate(root,target,rayParams)
+                    if savedRoute then
+                        wps, path, goal, routeType = savedRoute, {learned=true}, target.Position, "learned-success"
+                        print(string.format("[Sprout Path %s] no fresh path; recovered with validated learned route (%.1f studs)",
+                            SCRIPT_VERSION,savedCost or 0))
+                    end
+                end
 
                 -- High-confidence memories may request a bypass; other memories
                 -- influence route selection through soft penalties.
@@ -2602,19 +3064,30 @@ local function startMovingTo(target)
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
                     if canDirectApproach(target.Position, root.Position, rayParams) then
                         movementStatus = "Path failed; trying direct approach"
-                        if directApproach(target, rayParams, gen) and isAtSprout(root, target) then
+                        local directStart = root.Position
+                        local directSucceeded, directTrace = directApproach(target, rayParams, gen)
+                        if directSucceeded and isAtSprout(root, target) then
+                            SuccessfulRoutes.record(target, directStart, directTrace or {root.Position}, "direct-no-path")
                             movementStatus = "Reached target"
                             break
+                        else
+                            StuckMemory.recordEvent("DirectApproachFailed", root.Position, target, "after " .. tostring(perr))
+                            rememberStuck(stuckPoints, root.Position, target, "DirectApproachFailed")
                         end
                     end
                     -- Infinite Yield's pathfind-follow falls back to a plain MoveTo toward
                     -- the target when ComputeAsync gives no path, then plans again. Do the
                     -- same, but with obstacle steering, so NoPath never leaves us standing still.
                     movementStatus = "No route (" .. tostring(perr) .. "); walking toward Sprout"
-                    if steerToward(hum, root, target.Position, gen, target, 4)
-                        and isAtSprout(root, target) then
+                    local steerStart = root.Position
+                    local steeringSucceeded, steeringTrace = steerToward(hum, root, target.Position, gen, target, 4)
+                    if steeringSucceeded and isAtSprout(root, target) then
+                        SuccessfulRoutes.record(target, steerStart, steeringTrace or {root.Position}, "steered-no-path")
                         movementStatus = "Reached target"
                         break
+                    elseif not steeringSucceeded then
+                        StuckMemory.recordEvent("SteeringFailed", root.Position, target, "after " .. tostring(perr))
+                        rememberStuck(stuckPoints, root.Position, target, "SteeringFailed")
                     end
                     if gen ~= movementGeneration then break end
                     for _, g in ipairs(tried or {}) do rememberFailed(g) end
@@ -2626,7 +3099,12 @@ local function startMovingTo(target)
                         task.wait(PATH_RETRY_DELAY * math.min(3, 1 + math.floor(replanFailures / 3)))
                     end
                 else
-                    local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
+                    local route
+                    if routeType == "learned-success" then
+                        route = wps -- retain the exact validated saved waypoint sequence
+                    else
+                        route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
+                    end
                     drawRoute(route, VIZ_PATH)
                     if DEBUG_PATHING then
                         local len = 0
@@ -2661,6 +3139,7 @@ local function startMovingTo(target)
                             approachFails = 0
                         elseif atSprout then
                             hum:MoveTo(root.Position)
+                            SuccessfulRoutes.record(target, routeStartPos, route, routeType)
                             movementStatus = "Reached target"
                             break
                         elseif routeType == "cardinal" or routeType == "field" or routeType == "chained"
@@ -2671,12 +3150,23 @@ local function startMovingTo(target)
                             local arrived = false
                             if canDirectApproach(target.Position, root.Position, rayParams) then
                                 movementStatus = "Direct approach"
-                                arrived = directApproach(target, rayParams, gen)
+                                local directArrived, directTrace = directApproach(target, rayParams, gen)
+                                arrived = directArrived
+                                if arrived then
+                                    local completedRoute = table.clone(route)
+                                    for _, tracePoint in ipairs(directTrace or {}) do
+                                        table.insert(completedRoute,tracePoint)
+                                    end
+                                    SuccessfulRoutes.record(target, routeStartPos, completedRoute, routeType .. "+direct")
+                                end
                             end
                             if arrived and isAtSprout(root, target) then
                                 movementStatus = "Reached target"
                                 break
                             end
+                            StuckMemory.recordEvent("DirectApproachFailed", root.Position, target,
+                                "routeType=" .. tostring(routeType))
+                            rememberStuck(stuckPoints, root.Position, target, "DirectApproachFailed")
                             -- Didn't make it: mark this side failed so the next
                             -- replan chooses the next-best direction.
                             approachFails += 1
@@ -2699,12 +3189,20 @@ local function startMovingTo(target)
                         replanFailures += 1
                         movementStatus = "Replanning: " .. tostring(reason)
                         if reason == "Target moved" then
+                            StuckMemory.recordEvent("Interrupted", root.Position, target, "Target moved during route")
                             movementStatus = "Target moved; replanning"
                             table.clear(failedGoals)
                             approachFails, stuckStreak, wideMode = 0, 0, false
                             replanFailures = 0
                         end
+                        if reason == "Path blocked" then
+                            StuckMemory.recordEvent("PathBlocked", root.Position, target,
+                                "waypoint=" .. tostring(state.index))
+                            rememberStuck(stuckPoints, root.Position, target, "PathBlocked")
+                        end
                         if reason == "Jump failed" then
+                            StuckMemory.recordEvent("JumpFailed", root.Position, target,
+                                "jump waypoint=" .. tostring(state.index))
                             stuckStreak += 1
                             rememberFailed(goal)
                             rememberStuck(stuckPoints, root.Position, target, "jump")
@@ -2712,6 +3210,8 @@ local function startMovingTo(target)
                             task.wait(PATH_RETRY_DELAY)
                         end
                         if reason == "Stuck at waypoint" then
+                            StuckMemory.recordEvent("WaypointStuck", root.Position, target,
+                                "waypoint=" .. tostring(state.index))
                             stuckStreak += 1
                             rememberFailed(goal) -- avoid this side next time
 
@@ -2741,7 +3241,12 @@ local function startMovingTo(target)
                                         StuckMemory.recordBypassSuccess(sp, preferredSide)
                                     else
                                         StuckMemory.recordBypassFailure(sp, preferredSide)
+                                        StuckMemory.recordEvent("BypassFailed", root.Position, target,
+                                            "recovery side=" .. tostring(preferredSide))
                                     end
+                                else
+                                    StuckMemory.recordEvent("BypassUnavailable", root.Position, target,
+                                        "no grounded bypass point")
                                 end
                             end
 
