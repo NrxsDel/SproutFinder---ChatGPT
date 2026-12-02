@@ -2,6 +2,11 @@
     BEE SWARM SIMULATOR
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
+
+    Fix38: confidence-weighted spatial learning, verified stall observations,
+           successful-traversal feedback, soft route penalties, scored bypasses,
+           failed-side tracking, batched/backup JSON persistence, and recovery backoff.
+
 ]]
 
 --==================================================
@@ -69,14 +74,13 @@ local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix37"
--- Fix37 changes:
---   * Persistent stuck-location memory has no age-based expiry or point-count cap.
---   * Records remain PlaceId-specific and survive target changes and script restarts.
---   * Corrupted/invalid records and implausibly future-dated records are still rejected.
---   * Temporary PathfindingModifier stuck zones retain their separate 90-second
---     lifetime and are still cleared when the active target changes.
---   * Existing 3D merge, route avoidance, bypass, and movement behavior is kept.
+local SCRIPT_VERSION = "Fix38"
+-- Fix38 changes:
+--   * Unlimited persistent spatial memory with confidence and traversal feedback.
+--   * Confidence-weighted route scoring, optional high-confidence bypasses, and
+--     failed-side tracking rather than permanent forbidden zones.
+--   * Verified stall detection, obstruction localization, batched JSON writes,
+--     backup recovery, vertical-aware clustering, and bounded replan backoff.
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -711,24 +715,12 @@ local WIDE_AGENT = {
     Costs={Water=20}
 }
 -- Fix31 flags/state (helpers further down assign to these upvalues)
-local USE_STUCK_BLOCKERS = true  -- repeat stalls at one spot also add a client-side PathfindingModifier zone
 local USE_CLIENT_LINKS = true    -- experimental: client-side PathfindingLink for elevated Sprouts
-local stuckBlockerCount = 0
-local stuckZoneFolder, navLinkFolder = nil, nil
+local navLinkFolder = nil
 
-local function createPath(s)
-    local settings = s or STRICT_AGENT
-    if stuckBlockerCount > 0 then
-        -- Stuck zones carry the modifier label "SFStuck"; give it an infinite cost.
-        local copy = {}
-        for k, v in pairs(settings) do copy[k] = v end
-        local costs = {}
-        for k, v in pairs(settings.Costs or {}) do costs[k] = v end
-        costs.SFStuck = math.huge
-        copy.Costs = costs
-        settings = copy
-    end
-    return PathfindingService:CreatePath(settings)
+local function createPath(settings)
+    -- Fix38 intentionally avoids client-created PathfindingModifier blockers.
+    return PathfindingService:CreatePath(settings or STRICT_AGENT)
 end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
 local function isAtSprout(root, target)
@@ -990,7 +982,13 @@ local function scoreApproachPoint(ground, sproutPos, params)
         end
     end
 
-    -- 2) Is the point crowded by steep surfaces (walls, trunks)?
+    -- 2) Softly penalize remembered failures without making them forbidden.
+    local memorySystem = Navigation.StuckMemory
+    if memorySystem and memorySystem.penaltyAt then
+        score += memorySystem.penaltyAt(ground) * 0.35
+    end
+
+    -- 3) Is the point crowded by steep surfaces (walls, trunks)?
     for _, d in ipairs(CARD_PROBES) do
         local hit = workspace:Raycast(ground, d * 3, params)
         if hit and math.abs(hit.Normal.Y) < 0.5 then
@@ -1233,7 +1231,10 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
         grounded = buildGrounded(false)
     end
     table.sort(grounded, function(a, b)
-        return math.abs(a.Y - root.Position.Y) < math.abs(b.Y - root.Position.Y)
+        local mem = Navigation.StuckMemory
+        local pa = math.abs(a.Y - root.Position.Y) + (mem and mem.penaltyAt and mem.penaltyAt(a) or 0)
+        local pb = math.abs(b.Y - root.Position.Y) + (mem and mem.penaltyAt and mem.penaltyAt(b) or 0)
+        return pa < pb
     end)
 
     local tripDistance = flatDistance(root.Position, target.Position)
@@ -1285,6 +1286,8 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
                 successes += 1
                 local w = p:GetWaypoints()
                 local cost = pathLength(w) + side.score * 2
+                local mem = Navigation.StuckMemory
+                if mem and mem.penaltyForWaypoints then cost += mem.penaltyForWaypoints(w) end
                 for _, wp in ipairs(w) do
                     if wp.Action == Enum.PathWaypointAction.Jump then cost += 6 end
                 end
@@ -1330,6 +1333,8 @@ local function findApproachPath(root, target, failedGoals, primaryAgent, options
         local p, err = Navigation.Native.computePath(root.Position, grounded[i], primary)
         if p then
             local w = p:GetWaypoints(); local c = pathLength(w); succ += 1
+            local mem = Navigation.StuckMemory
+            if mem and mem.penaltyForWaypoints then c += mem.penaltyForWaypoints(w) end
             if c < bcost then best, bwp, bcost, bgoal = p, w, c, grounded[i] end
         else
             record("strict:" .. tostring(err))
@@ -1751,6 +1756,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
     local params = makeRayParams(target)
     local index = 2
     local lp, lprog = root.Position, os.clock()
+    local bestWaypointDistance = #route >= 2 and (root.Position - route[2].Position).Magnitude or math.huge
     local tier, side = 0, 1
     local lhc = 0
     local jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
@@ -1799,6 +1805,8 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
             jumpCompleted, jumpAttempts = false, 0
             jumpFrom, jumpAirAt, jumpNextAttemptAt = nil, 0, 0
             jumpIssued = false
+            bestWaypointDistance = route[i] and (root.Position - route[i].Position).Magnitude or math.huge
+            lp, lprog, tier = root.Position, os.clock(), 0
         end
         state.index = i
     end
@@ -1901,6 +1909,10 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                 break
             end
             skipped = true
+            local memorySystem = Navigation.StuckMemory
+            if memorySystem and memorySystem.observeTraversal then
+                memorySystem.observeTraversal(pos, state)
+            end
             if index == #route then return finish(true, "End") end
             aim(index + 1)
         end
@@ -1923,18 +1935,33 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
             end
         end
 
-        if flatDistance(pos, lp) >= 0.8 then
+        local distanceToWaypoint = (pos - wp.Position).Magnitude
+        local madeForwardProgress = distanceToWaypoint <= bestWaypointDistance - 0.35
+        if madeForwardProgress then
+            bestWaypointDistance = distanceToWaypoint
             lp, lprog, tier = pos, now, 0
         else
             local stalled = now - lprog
             local jumpPending = wp.Action == Enum.PathWaypointAction.Jump
                 and jumpIndex == index and jumpAttempts > 0 and jumpAttempts < JUMP_MAX_ATTEMPTS
-            if stalled >= 2.2 and not jumpPending then
+            local safelyAway = distanceToWaypoint > math.max(6, WAYPOINT_REACHED_DISTANCE + 1.5)
+            local groundedNow = hum.FloorMaterial ~= Enum.Material.Air
+            local obstructionAhead = false
+            if safelyAway and groundedNow and wp.Action ~= Enum.PathWaypointAction.Jump then
+                local toward = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
+                if toward.Magnitude > 0.5 then
+                    local hit = workspace:Raycast(pos + Vector3.new(0, 1.25, 0),
+                        toward.Unit * math.min(toward.Magnitude, 7), params)
+                    obstructionAhead = hit ~= nil and math.abs(hit.Normal.Y) < 0.65
+                end
+            end
+            if stalled >= 3.0 and safelyAway and groundedNow and not jumpPending
+                and (obstructionAhead or stalled >= 4.2) then
                 logStuck(hum, root, wp, params, index, #route)
                 return finish(false, "Stuck at waypoint")
             elseif stalled >= 1.2 and tier < 2 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 2
-                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then triggerJump(hum) end
+                if safeRecoveryJump(wp, pos) and groundedNow then triggerJump(hum) end
                 local tw = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
                 if tw.Magnitude > 0.1 then
                     local dir = tw.Unit
@@ -1945,7 +1972,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                 end
             elseif stalled >= 0.6 and tier < 1 and wp.Action ~= Enum.PathWaypointAction.Jump then
                 tier = 1
-                if safeRecoveryJump(wp, pos) and hum.FloorMaterial ~= Enum.Material.Air then triggerJump(hum) end
+                if safeRecoveryJump(wp, pos) and groundedNow then triggerJump(hum) end
             end
         end
         task.wait()
@@ -1963,6 +1990,19 @@ local function runDiagnosis()
             #Players:GetPlayers(), tostring(workspace.StreamingEnabled), RUN_ID,
             runEnv.__SproutFinderRun, tostring(isCurrentRun())))
         sflog("INFO", getCameraDiagnostic())
+        local memorySystem = Navigation.StuckMemory
+        if memorySystem then
+            local total, strong, confidenceSum = #memorySystem.points, 0, 0
+            for _, point in ipairs(memorySystem.points) do
+                local confidence = memorySystem.effectiveConfidence(point)
+                confidenceSum += confidence
+                if confidence >= 0.78 then strong += 1 end
+            end
+            sflog("INFO", string.format(
+                "stuckMemory: records=%d highConfidence=%d avgConfidence=%.2f dirty=%s file=%s",
+                total, strong, total > 0 and confidenceSum / total or 0,
+                tostring(memorySystem.dirty), memorySystem.fileName))
+        end
         local root, hum = getRoot(), getHumanoid()
         if not root or not hum then sflog("WARN", "No character available"); return end
         local tgt = currentTarget
@@ -2039,38 +2079,29 @@ end
 -- MOVEMENT CONTROLLER
 --==================================================
 --==================================================
--- STUCK MEMORY (Fix31)
+-- STUCK MEMORY (Fix38 learning architecture)
 --==================================================
--- Why it used to get stuck in the SAME places: a stall only blacklisted the
--- approach GOAL. The route from where you stood still ran through the same
--- obstacle (the navigation mesh believes it is walkable), and the unstick
--- steering aimed at the very waypoint that was blocked. Now the stall LOCATION
--- is remembered and used three ways:
---   1. routes passing within STUCK_AVOID_RADIUS of it are replaced by a bypass
---      route through a sideways waypoint;
---   2. unstick steering aims at that sideways point instead of the blocker;
---   3. a repeat stall at the same spot also adds a client-side "stuck zone"
---      (PathfindingModifier, label SFStuck, infinite cost) the planner avoids.
-local STUCK_MERGE_RADIUS = 8
+-- Stalls are recorded at an estimated obstruction location. Confidence-weighted
+-- scoring influences candidate and route selection; only strong records request
+-- an optional bypass. Client-created PathfindingModifier blockers are disabled.
+local STUCK_MERGE_RADIUS = 5.5
+local STUCK_MERGE_VERTICAL = 3.5
 local STUCK_AVOID_RADIUS = 5
 local STUCK_BYPASS_OFFSET = 10
 
--- Persistent stall memory is shared spatially by every target in this PlaceId.
--- targetKey is diagnostic metadata only; it does not filter route avoidance.
--- Keep this subsystem in one namespace to avoid adding many Luau top-level locals.
+-- Records never expire. Their influence decays with age and successful traversal.
 local StuckMemory = {
-    -- Persistent records are intentionally retained indefinitely (no TTL or count cap).
-    -- This is separate from the short-lived in-world PathfindingModifier blockers.
-    blockerSeconds = 90,
     fileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".json",
-    points = {},
+    backupFileName = "SproutFinder_StuckMemory_" .. tostring(PlaceId) .. ".bak.json",
+    saveDelay = 2.5, dirty = false, saveScheduled = false, points = {},
+    index = {}, cellSizeXZ = 32, cellSizeY = 16,
 }
+Navigation.StuckMemory = StuckMemory
 
 function StuckMemory.isFiniteNumber(value)
     return type(value) == "number" and value == value
         and value ~= math.huge and value ~= -math.huge
 end
-
 function StuckMemory.getTargetKey(target)
     if not target then return "Unknown" end
     local name, field, kind = "Unknown", "Unknown", "Unknown"
@@ -2079,165 +2110,306 @@ function StuckMemory.getTargetKey(target)
     pcall(function() kind = getSproutType(target) end)
     return tostring(kind) .. "|" .. tostring(field) .. "|" .. tostring(name)
 end
-
-function StuckMemory.save(points)
-    if type(writefileFunction) ~= "function" then return false end
+function StuckMemory.effectiveConfidence(point, now)
+    local confidence = math.clamp(tonumber(point.confidence) or 0.25, 0.001, 0.98)
+    local age = math.max(0, (now or os.time()) - (tonumber(point.time) or os.time()))
+    -- A 60-day decay time constant changes route influence only; records remain.
+    return math.max(0.001, confidence * math.exp(-age / (60 * 86400)))
+end
+function StuckMemory.cellKey(x, y, z)
+    return tostring(math.floor(x / StuckMemory.cellSizeXZ)) .. ":"
+        .. tostring(math.floor(y / StuckMemory.cellSizeY)) .. ":"
+        .. tostring(math.floor(z / StuckMemory.cellSizeXZ))
+end
+function StuckMemory.rebuildIndex()
+    local index = {}
+    for _, point in ipairs(StuckMemory.points) do
+        if point and typeof(point.pos) == "Vector3" then
+            local pos = point.pos
+            local key = StuckMemory.cellKey(pos.X, pos.Y, pos.Z)
+            index[key] = index[key] or {}
+            table.insert(index[key], point)
+        end
+    end
+    StuckMemory.index = index
+end
+function StuckMemory.eachNearby(pos, callback)
+    if typeof(pos) ~= "Vector3" or type(callback) ~= "function" then return false end
+    local cx=math.floor(pos.X/StuckMemory.cellSizeXZ)
+    local cy=math.floor(pos.Y/StuckMemory.cellSizeY)
+    local cz=math.floor(pos.Z/StuckMemory.cellSizeXZ)
+    for x=cx-1,cx+1 do
+        for y=cy-1,cy+1 do
+            for z=cz-1,cz+1 do
+                local bucket=StuckMemory.index[StuckMemory.cellKey(
+                    x*StuckMemory.cellSizeXZ,y*StuckMemory.cellSizeY,z*StuckMemory.cellSizeXZ)]
+                if bucket then
+                    for _,point in ipairs(bucket) do
+                        if callback(point) == true then return true end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+function StuckMemory.encode(points)
     local records = {}
     for i = 1, #points do
         local point = points[i]
         if point and typeof(point.pos) == "Vector3"
             and StuckMemory.isFiniteNumber(point.time)
             and StuckMemory.isFiniteNumber(point.count) then
+            local sides = type(point.sideFailures) == "table" and point.sideFailures or {}
+            local function sideRecord(v)
+                v = type(v) == "table" and v or {}
+                return {count = math.clamp(tonumber(v.count) or 0, 0, 1000),
+                    time = StuckMemory.isFiniteNumber(v.time) and v.time or 0}
+            end
             table.insert(records, {
-                x = point.pos.X, y = point.pos.Y, z = point.pos.Z,
-                count = math.clamp(math.floor(point.count), 1, 1000000),
-                time = point.time,
-                targetKey = type(point.targetKey) == "string" and point.targetKey or "Unknown",
+                x=point.pos.X, y=point.pos.Y, z=point.pos.Z,
+                count=math.clamp(math.floor(point.count),1,1000000),
+                failures=math.clamp(math.floor(tonumber(point.failures) or point.count),1,1000000),
+                successes=math.clamp(math.floor(tonumber(point.successes) or 0),0,1000000),
+                confidence=math.clamp(tonumber(point.confidence) or 0.25,0.001,0.98),
+                time=point.time, lastSuccess=tonumber(point.lastSuccess) or 0,
+                targetKey=type(point.targetKey)=="string" and point.targetKey or "Unknown",
+                observationKind=type(point.observationKind)=="string" and point.observationKind or "stall",
+                sideFailures={left=sideRecord(sides.left),right=sideRecord(sides.right)},
+                lastBypassSide=point.lastBypassSide == 1 and 1 or (point.lastBypassSide == -1 and -1 or 0),
             })
         end
     end
-    local payload = {
-        version = 1,
-        placeId = PlaceId,
-        savedAt = os.time(),
-        points = records,
-    }
-    local ok, err = pcall(function()
-        writefileFunction(StuckMemory.fileName, HttpService:JSONEncode(payload))
-    end)
-    if not ok then warn("[Stuck Memory] Save failed:", err) end
-    return ok
+    return HttpService:JSONEncode({version=2,placeId=PlaceId,savedAt=os.time(),points=records})
 end
-
+function StuckMemory.flush()
+    if not StuckMemory.dirty or type(writefileFunction) ~= "function" then return false end
+    local okEncode, encoded = pcall(StuckMemory.encode, StuckMemory.points)
+    if not okEncode then warn("[Stuck Memory] JSON encoding failed:",encoded); return false end
+    local backupOK = pcall(function() writefileFunction(StuckMemory.backupFileName,encoded) end)
+    local primaryOK, primaryErr = pcall(function() writefileFunction(StuckMemory.fileName,encoded) end)
+    if primaryOK then
+        StuckMemory.dirty=false
+        if not backupOK then warn("[Stuck Memory] Backup write failed; primary saved") end
+        return true
+    end
+    warn("[Stuck Memory] Save failed:",primaryErr)
+    if not StuckMemory.saveScheduled then
+        StuckMemory.saveScheduled=true
+        task.delay(5,function()
+            StuckMemory.saveScheduled=false
+            if StuckMemory.dirty then StuckMemory.flush() end
+        end)
+    end
+    return false
+end
+function StuckMemory.scheduleSave()
+    StuckMemory.dirty=true
+    if StuckMemory.saveScheduled then return end
+    StuckMemory.saveScheduled=true
+    task.delay(StuckMemory.saveDelay,function()
+        StuckMemory.saveScheduled=false
+        if StuckMemory.dirty then StuckMemory.flush() end
+    end)
+end
+function StuckMemory.save(points)
+    if type(points)=="table" then StuckMemory.points=points end
+    StuckMemory.scheduleSave()
+    return true
+end
+function StuckMemory.decodeFile(fileName)
+    if type(isfileFunction)~="function" or type(readfileFunction)~="function" then return nil,"File API unavailable" end
+    local exists=false
+    local existsOK=pcall(function() exists=isfileFunction(fileName)==true end)
+    if not existsOK or not exists then return nil,"Missing" end
+    local ok,data=pcall(function() return HttpService:JSONDecode(readfileFunction(fileName)) end)
+    if not ok then return nil,"Invalid JSON" end
+    if type(data)~="table" or (data.version~=1 and data.version~=2)
+        or data.placeId~=PlaceId or type(data.points)~="table" then return nil,"Invalid schema or PlaceId" end
+    return data
+end
 function StuckMemory.load()
-    local points = {}
-    if type(isfileFunction) ~= "function" or type(readfileFunction) ~= "function" then
-        return points
+    local data,why=StuckMemory.decodeFile(StuckMemory.fileName)
+    if not data then
+        local backup,backupWhy=StuckMemory.decodeFile(StuckMemory.backupFileName)
+        if backup then
+            data=backup
+            warn("[Stuck Memory] Primary unavailable ("..tostring(why).."); recovered from backup")
+        else
+            if why ~= "Missing" or backupWhy ~= "Missing" then
+                warn("[Stuck Memory] Primary/backup recovery unavailable; starting with an empty session memory")
+            end
+            return {}
+        end
     end
-    local existsOk, exists = pcall(function()
-        return isfileFunction(StuckMemory.fileName) == true
-    end)
-    if not existsOk or not exists then return points end
-
-    local ok, data = pcall(function()
-        return HttpService:JSONDecode(readfileFunction(StuckMemory.fileName))
-    end)
-    if not ok or type(data) ~= "table" or data.version ~= 1
-        or data.placeId ~= PlaceId or type(data.points) ~= "table" then
-        return points
-    end
-
-    local now = os.time()
-    for _, record in ipairs(data.points) do
-        if type(record) == "table"
-            and StuckMemory.isFiniteNumber(record.x)
-            and StuckMemory.isFiniteNumber(record.y)
-            and StuckMemory.isFiniteNumber(record.z)
-            and StuckMemory.isFiniteNumber(record.time)
-            and StuckMemory.isFiniteNumber(record.count)
-            -- Reject timestamps too far in the future, but never expire old records.
-            and record.time <= now + 300 then
-            table.insert(points, {
-                pos = Vector3.new(record.x, record.y, record.z),
-                count = math.clamp(math.floor(record.count), 1, 1000000),
-                time = record.time,
-                targetKey = type(record.targetKey) == "string" and record.targetKey or "Unknown",
+    local points,now={},os.time()
+    for _,record in ipairs(data.points) do
+        if type(record)=="table" and StuckMemory.isFiniteNumber(record.x)
+            and StuckMemory.isFiniteNumber(record.y) and StuckMemory.isFiniteNumber(record.z)
+            and StuckMemory.isFiniteNumber(record.time) and StuckMemory.isFiniteNumber(record.count)
+            and record.time<=now+300 then
+            local failures=math.clamp(math.floor(tonumber(record.failures) or record.count),1,1000000)
+            local sides=type(record.sideFailures)=="table" and record.sideFailures or {}
+            local function readSide(v)
+                v=type(v)=="table" and v or {}
+                return {count=math.clamp(tonumber(v.count) or 0,0,1000),
+                    time=StuckMemory.isFiniteNumber(v.time) and v.time or 0}
+            end
+            table.insert(points,{
+                pos=Vector3.new(record.x,record.y,record.z),
+                count=math.clamp(math.floor(record.count),1,1000000),failures=failures,
+                successes=math.clamp(math.floor(tonumber(record.successes) or 0),0,1000000),
+                confidence=math.clamp(tonumber(record.confidence)
+                    or (data.version == 1 and 0.30 or math.min(0.85,0.25+failures*0.12)),0.001,0.98),
+                time=record.time,lastSuccess=tonumber(record.lastSuccess) or 0,
+                targetKey=type(record.targetKey)=="string" and record.targetKey or "Unknown",
+                observationKind=type(record.observationKind)=="string" and record.observationKind
+                    or (data.version == 1 and "legacy" or "stall"),
+                sideFailures={left=readSide(sides.left),right=readSide(sides.right)},
+                lastBypassSide=record.lastBypassSide == 1 and 1 or (record.lastBypassSide == -1 and -1 or 0),
             })
         end
     end
     return points
 end
-
-StuckMemory.points = StuckMemory.load()
+StuckMemory.points=StuckMemory.load()
+StuckMemory.rebuildIndex()
+function StuckMemory.penaltyAt(pos)
+    if typeof(pos)~="Vector3" then return 0 end
+    local total,now=0,os.time()
+    StuckMemory.eachNearby(pos,function(point)
+        local dx,dz=pos.X-point.pos.X,pos.Z-point.pos.Z
+        local horizontal=math.sqrt(dx*dx+dz*dz)
+        local vertical=math.abs(pos.Y-point.pos.Y)
+        if horizontal<16 and vertical<12 then
+            local confidence=StuckMemory.effectiveConfidence(point,now)
+            total+=confidence*(1-horizontal/16)*math.max(0.12,1-vertical/12)*28
+        end
+    end)
+    return math.min(total,70)
+end
+function StuckMemory.penaltyForWaypoints(waypoints)
+    local total=0
+    for i=2,#waypoints do
+        local a,b=waypoints[i-1].Position,waypoints[i].Position
+        local distance=(b-a).Magnitude
+        local samples=math.max(1,math.ceil(distance/4))
+        for sample=1,samples do
+            local point=a:Lerp(b,sample/samples)
+            total+=StuckMemory.penaltyAt(point)*(0.45/samples)
+        end
+    end
+    return total
+end
+function StuckMemory.observeTraversal(pos,routeState)
+    if typeof(pos)~="Vector3" then return end
+    routeState.memoryObserved=routeState.memoryObserved or {}
+    local changed=false
+    StuckMemory.eachNearby(pos,function(point)
+        if not routeState.memoryObserved[point] and (point.pos-pos).Magnitude<=3.5 then
+            routeState.memoryObserved[point]=true
+            point.successes=(point.successes or 0)+1
+            point.lastSuccess=os.time()
+            point.confidence=math.max(0.001,(point.confidence or 0.25)-0.22)
+            changed=true
+        end
+    end)
+    if changed then StuckMemory.scheduleSave() end
+end
+function StuckMemory.recordBypassFailure(point,side)
+    if not point or (side~=1 and side~=-1) then return end
+    point.sideFailures=point.sideFailures or {left={count=0,time=0},right={count=0,time=0}}
+    local key=side==1 and "left" or "right"
+    local entry=point.sideFailures[key] or {count=0,time=0}
+    local age=math.max(0,os.time()-(entry.time or 0))
+    entry.count=math.min(1000,(entry.count or 0)*math.exp(-age/600)+1)
+    entry.time=os.time(); point.sideFailures[key]=entry
+    point.lastBypassSide=side
+    StuckMemory.scheduleSave()
+end
+function StuckMemory.recordBypassSuccess(point,side)
+    if not point or (side~=1 and side~=-1) then return end
+    local key=side==1 and "left" or "right"
+    local entry=point.sideFailures and point.sideFailures[key]
+    if entry then entry.count=math.max(0,(entry.count or 0)-1) end
+    point.lastBypassSide=side
+    StuckMemory.scheduleSave()
+end
+function StuckMemory.chooseBypassSide(point)
+    local sides=point and point.sideFailures or {}
+    local function cost(side)
+        local key=side==1 and "left" or "right"
+        local entry=sides[key] or {}
+        local age=math.max(0,os.time()-(entry.time or 0))
+        return (entry.count or 0)*math.exp(-age/600)
+    end
+    local left,right=cost(1),cost(-1)
+    if math.abs(left-right)<0.05 then
+        return point and point.lastBypassSide==1 and -1 or 1
+    end
+    return left<right and 1 or -1
+end
 
 local function clearStuckBlockers()
-    if stuckZoneFolder then pcall(function() stuckZoneFolder:Destroy() end) end
-    stuckZoneFolder = nil
-    stuckBlockerCount = 0
+    -- Remove a legacy folder left behind by an earlier script version.
+    local oldFolder = workspace:FindFirstChild("SproutFinderStuckZones")
+    if oldFolder then pcall(function() oldFolder:Destroy() end) end
 end
-
-local function addStuckBlocker(pos)
-    if not USE_STUCK_BLOCKERS then return end
-    pcall(function()
-        if not stuckZoneFolder or not stuckZoneFolder.Parent then
-            stuckZoneFolder = Instance.new("Folder")
-            stuckZoneFolder.Name = "SproutFinderStuckZones"
-            stuckZoneFolder.Parent = workspace
-        end
-        local existing = stuckZoneFolder:GetChildren()
-        if #existing >= 4 then existing[1]:Destroy() end
-
-        local part = Instance.new("Part")
-        part.Name = "StuckZone"
-        part.Anchored = true
-        part.CanCollide = false
-        part.CanQuery = false
-        part.CanTouch = false
-        part.CastShadow = false
-        part.Size = Vector3.new(8, 14, 8)
-        part.Position = pos
-        part.Material = Enum.Material.Neon
-        part.Color = Color3.fromRGB(255, 60, 60)
-        part.Transparency = SHOW_PATH_VISUAL and 0.85 or 1
-        part:SetAttribute("CreatedAt", os.clock())
-        local modifier = Instance.new("PathfindingModifier")
-        modifier.Label = "SFStuck"
-        modifier.Parent = part
-        part.Parent = stuckZoneFolder
-        stuckBlockerCount = #stuckZoneFolder:GetChildren()
-        print(string.format("[Stuck zone %s] blocked (%.0f, %.0f, %.0f)",
-            SCRIPT_VERSION, pos.X, pos.Y, pos.Z))
-    end)
-end
-
 local function pruneStuckMemory(stuckPoints)
-    local now = os.time()
-    local changed = false
-    for i = #stuckPoints, 1, -1 do
-        local timestamp = stuckPoints[i].time
-        if not StuckMemory.isFiniteNumber(timestamp)
-            or timestamp > now + 300 then
-            -- Keep every valid historical location; remove only invalid/future data.
-            table.remove(stuckPoints, i)
-            changed = true
+    local now,changed=os.time(),false
+    for i=#stuckPoints,1,-1 do
+        local point=stuckPoints[i]
+        if type(point)~="table" or typeof(point.pos)~="Vector3"
+            or not StuckMemory.isFiniteNumber(point.time) or point.time>now+300 then
+            table.remove(stuckPoints,i); changed=true
         end
     end
-    if changed then StuckMemory.save(stuckPoints) end
-
-    -- Blockers are temporary navigation instances, so their clock remains os.clock().
-    local clockNow = os.clock()
-    if stuckZoneFolder then
-        for _, part in ipairs(stuckZoneFolder:GetChildren()) do
-            if clockNow - (part:GetAttribute("CreatedAt") or 0) > StuckMemory.blockerSeconds then
-                part:Destroy()
-            end
-        end
-        stuckBlockerCount = #stuckZoneFolder:GetChildren()
-        if stuckBlockerCount == 0 then
-            stuckZoneFolder:Destroy()
-            stuckZoneFolder = nil
-        end
+    if changed then
+        StuckMemory.rebuildIndex()
+        StuckMemory.scheduleSave()
     end
 end
-
-local function rememberStuck(stuckPoints, pos, target)
-    local now = os.time()
-    local targetKey = StuckMemory.getTargetKey(target)
-    for _, s in ipairs(stuckPoints) do
-        -- Stalls on different elevations are different failures; compare full 3D distance.
-        if (s.pos - pos).Magnitude < STUCK_MERGE_RADIUS then
-            s.count += 1
-            s.pos = (s.pos + pos) / 2
-            s.time = now
-            s.targetKey = targetKey
-            StuckMemory.save(stuckPoints)
-            return s
-        end
+local function estimateStuckLocation(root,waypoint,params)
+    if not root or not waypoint then return root and root.Position or Vector3.zero end
+    local delta=Vector3.new(waypoint.Position.X-root.Position.X,0,waypoint.Position.Z-root.Position.Z)
+    if delta.Magnitude>0.5 then
+        local hit=workspace:Raycast(root.Position+Vector3.new(0,1.25,0),
+            delta.Unit*math.min(delta.Magnitude,8),params)
+        if hit and math.abs(hit.Normal.Y)<0.65 then return hit.Position end
     end
-    local s = {pos = pos, count = 1, time = now, targetKey = targetKey}
-    table.insert(stuckPoints, s)
-    StuckMemory.save(stuckPoints)
-    return s
+    return root.Position
+end
+local function rememberStuck(stuckPoints,pos,target,observationKind)
+    local now,targetKey=os.time(),StuckMemory.getTargetKey(target)
+    observationKind = observationKind == "jump" and "jump" or "stall"
+    local mergedPoint=nil
+    StuckMemory.eachNearby(pos,function(point)
+        local horizontal=Vector3.new(point.pos.X-pos.X,0,point.pos.Z-pos.Z).Magnitude
+        if horizontal<STUCK_MERGE_RADIUS and math.abs(point.pos.Y-pos.Y)<STUCK_MERGE_VERTICAL then
+            local failures=(point.failures or point.count or 1)+1
+            point.pos=(point.pos*(failures-1)+pos)/failures
+            point.count=(point.count or 1)+1; point.failures=failures
+            point.confidence=math.min(0.98,(point.confidence or 0.25)
+                + (observationKind == "jump" and 0.08 or 0.18))
+            point.time=now; point.targetKey=targetKey
+            if observationKind == "stall" then point.observationKind = "stall" end
+            mergedPoint=point
+            return true
+        end
+    end)
+    if mergedPoint then
+        StuckMemory.rebuildIndex()
+        StuckMemory.scheduleSave()
+        return mergedPoint
+    end
+    local point={pos=pos,count=1,failures=1,successes=0,
+        confidence=observationKind == "jump" and 0.20 or 0.37,time=now,
+        lastSuccess=0,targetKey=targetKey,observationKind=observationKind,
+        sideFailures={left={count=0,time=0},right={count=0,time=0}}}
+    table.insert(stuckPoints,point)
+    StuckMemory.rebuildIndex()
+    StuckMemory.scheduleSave()
+    return point
 end
 
 local function segmentDistance3D(p, a, b)
@@ -2249,20 +2421,28 @@ local function segmentDistance3D(p, a, b)
     return (p - closest).Magnitude, t * math.sqrt(len2)
 end
 
--- Returns the most-repeated remembered stall that this route runs through.
--- (A stall right under the start of the route doesn't count: we're standing there.)
+-- Returns a high-confidence remembered failure intersecting this route. Lower-
+-- confidence memories affect route scores but do not force a bypass.
 local function routeNearStuck(wps, stuckPoints)
     if not wps or #wps < 2 or #stuckPoints == 0 then return nil end
-    local travelled, worst = 0, nil
+    local travelled, worst, worstConfidence = 0, nil, 0
     for i = 2, #wps do
-        local a, b = wps[i - 1].Position, wps[i].Position
-        for _, s in ipairs(stuckPoints) do
-            local dist, along = segmentDistance3D(s.pos, a, b)
-            if dist < STUCK_AVOID_RADIUS and travelled + along > 3 then
-                if not worst or s.count > worst.count then worst = s end
-            end
+        local a,b=wps[i-1].Position,wps[i].Position
+        local length=(b-a).Magnitude
+        local samples=math.max(1,math.ceil(length/3))
+        for sample=1,samples do
+            local probe=a:Lerp(b,sample/samples)
+            StuckMemory.eachNearby(probe,function(point)
+                local confidence=StuckMemory.effectiveConfidence(point)
+                if confidence>=0.78 then
+                    local dist,along=segmentDistance3D(point.pos,a,b)
+                    if dist<STUCK_AVOID_RADIUS and travelled+along>3 and confidence>worstConfidence then
+                        worst,worstConfidence=point,confidence
+                    end
+                end
+            end)
         end
-        travelled += (b - a).Magnitude
+        travelled+=length
     end
     return worst
 end
@@ -2277,20 +2457,26 @@ local function bypassPoint(stuck, towardPos, side, target, char, refYs, params, 
     local g = projectToGround(
         stuck.pos + perp * STUCK_BYPASS_OFFSET + t * 3, target, char, refYs, params)
     if not g then return nil end
-    for _, s in ipairs(stuckPoints) do
-        if s ~= stuck and (s.pos - g).Magnitude < STUCK_AVOID_RADIUS + 1 then return nil end
-    end
+    local crowded=false
+    StuckMemory.eachNearby(g,function(point)
+        if point ~= stuck and StuckMemory.effectiveConfidence(point) >= 0.88
+            and (point.pos-g).Magnitude < STUCK_AVOID_RADIUS+1 then
+            crowded=true
+            return true
+        end
+    end)
+    if crowded then return nil end
     return g
 end
 
--- root -> bypass point -> goal, merged like a chained route. Tries the side that
--- alternates with each repeat, then the other side. Returns nil if neither works.
+-- root -> bypass point -> goal. Failed sides are penalized with a decaying score;
+-- equal scores alternate. The caller keeps the original route if no bypass works.
 local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, params)
     if not goalPoint then return nil end
     local char = getCharacter()
     if not char then return nil end
     local refYs = {math.min(target.Position.Y, root.Position.Y), target.Position.Y}
-    local first = (stuck.count % 2 == 1) and 1 or -1
+    local first = StuckMemory.chooseBypassSide(stuck)
 
     local function planSegment(from, to)
         local p = Navigation.Native.computePath(from, to, STRICT_AGENT)
@@ -2322,7 +2508,7 @@ local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, par
                     append(p1, w1)
                     append(p2, w2)
                     if not routeNearStuck(merged, stuckPoints) then
-                        return {chained = true, segments = segments}, merged, goalPoint
+                        return {chained = true, segments = segments}, merged, goalPoint, side
                     end
                 end
             end
@@ -2341,8 +2527,9 @@ local function startMovingTo(target)
     task.spawn(function()
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
+            local replanFailures = 0
             local wideMode = false -- plan with a bigger margin after repeated stalls
-            local stuckPoints = StuckMemory.points -- Fix37: persistent, shared across targets and runs
+            local stuckPoints = StuckMemory.points -- Fix38: persistent, shared across targets and runs
             clearStuckBlockers()
             local function rememberFailed(goal)
                 if goal then table.insert(failedGoals, goal) end
@@ -2359,6 +2546,13 @@ local function startMovingTo(target)
                 end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
                 pruneStuckMemory(stuckPoints)
+                if replanFailures >= 8 then
+                    warn("[Sprout Movement] Repeated route failures; applying recovery backoff")
+                    table.clear(failedGoals)
+                    replanFailures = 0
+                    task.wait(3.0)
+                    if gen ~= movementGeneration then break end
+                end
 
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
@@ -2376,16 +2570,26 @@ local function startMovingTo(target)
                 if gen ~= movementGeneration then break end
                 if not targetIsValid(target) then movementStatus = "Target lost"; break end
 
-                -- Fix31: never walk a route straight through a spot we already got stuck at.
+                -- High-confidence memories may request a bypass; other memories
+                -- influence route selection through soft penalties.
+                local bypassMemory, bypassSide = nil, nil
                 if path and #stuckPoints > 0 and routeType ~= "bypass" then
                     local bad = routeNearStuck(wps, stuckPoints)
                     if bad then
-                        local bpath, bwps, bgoal =
+                        local bpath, bwps, bgoal, bside =
                             buildBypassRoute(root, target, goal, bad, stuckPoints, rayParams)
                         if bpath then
-                            path, wps, goal, routeType = bpath, bwps, bgoal or goal, "bypass"
-                            print(string.format("[Sprout Path %s] bypass route around stall #%d",
-                                SCRIPT_VERSION, bad.count))
+                            local originalCost = pathLength(wps) + StuckMemory.penaltyForWaypoints(wps)
+                            local bypassCost = pathLength(bwps) + StuckMemory.penaltyForWaypoints(bwps)
+                            if bypassCost + 1 < originalCost then
+                                path, wps, goal, routeType = bpath, bwps, bgoal or goal, "bypass"
+                                bypassMemory, bypassSide = bad, bside
+                                print(string.format("[Sprout Path %s] selected lower-cost bypass around memory #%d",
+                                    SCRIPT_VERSION, bad.count))
+                            else
+                                print("[Sprout Path " .. SCRIPT_VERSION ..
+                                    "] retained original route; bypass did not improve route score")
+                            end
                         else
                             print("[Sprout Path " .. SCRIPT_VERSION ..
                                 "] route passes a remembered stall; no bypass found")
@@ -2394,6 +2598,7 @@ local function startMovingTo(target)
                 end
 
                 if not path then
+                    replanFailures += 1
                     movementStatus = "No route (" .. tostring(perr) .. "); retrying"
                     if canDirectApproach(target.Position, root.Position, rayParams) then
                         movementStatus = "Path failed; trying direct approach"
@@ -2413,7 +2618,13 @@ local function startMovingTo(target)
                     end
                     if gen ~= movementGeneration then break end
                     for _, g in ipairs(tried or {}) do rememberFailed(g) end
-                    task.wait(PATH_RETRY_DELAY)
+                    if replanFailures >= 8 then
+                        warn("[Sprout Movement] Repeated planning failures; backing off and resetting local goal exclusions")
+                        table.clear(failedGoals); replanFailures = 0
+                        task.wait(math.max(PATH_RETRY_DELAY, 3.0))
+                    else
+                        task.wait(PATH_RETRY_DELAY * math.min(3, 1 + math.floor(replanFailures / 3)))
+                    end
                 else
                     local route = nudgeRoute(smoothWaypoints(wps, rayParams), rayParams)
                     drawRoute(route, VIZ_PATH)
@@ -2426,12 +2637,17 @@ local function startMovingTo(target)
                             SCRIPT_VERSION, tostring(routeType or "ring"), #route, len,
                             flatDistance(root.Position, target.Position)))
                     end
-                    local state = {index = 2, plannedFor = target.Position}
+                    local state = {index = 2, plannedFor = target.Position,
+                        bypassMemory = bypassMemory, bypassSide = bypassSide}
                     movementStatus = "Following path"
                     local followed, reason = followRoute(hum, root, route, gen, target, state, path)
                     if gen ~= movementGeneration then break end
 
                     if followed and reason == "End" then
+                        replanFailures = 0
+                        if state.bypassMemory then
+                            StuckMemory.recordBypassSuccess(state.bypassMemory, state.bypassSide)
+                        end
                         wideMode, stuckStreak = false, 0
                         local moved = (target.Position - tpp).Magnitude
                         local near = flatDistance(root.Position, target.Position)
@@ -2464,6 +2680,7 @@ local function startMovingTo(target)
                             -- Didn't make it: mark this side failed so the next
                             -- replan chooses the next-best direction.
                             approachFails += 1
+                            replanFailures += 1
                             rememberFailed(goal)
                             if approachFails >= 4 then
                                 movementStatus = "Approach failed repeatedly; widening route search"
@@ -2475,20 +2692,22 @@ local function startMovingTo(target)
                             movementStatus = near <= TARGET_REACHED_DISTANCE
                                 and "Near Sprout but not reached; replanning"
                                 or "Approach incomplete; replanning"
+                            replanFailures += 1
                             rememberFailed(goal)
                         end
                     elseif not followed then
+                        replanFailures += 1
                         movementStatus = "Replanning: " .. tostring(reason)
                         if reason == "Target moved" then
                             movementStatus = "Target moved; replanning"
                             table.clear(failedGoals)
                             approachFails, stuckStreak, wideMode = 0, 0, false
+                            replanFailures = 0
                         end
                         if reason == "Jump failed" then
                             stuckStreak += 1
                             rememberFailed(goal)
-                            local jsp = rememberStuck(stuckPoints, root.Position, target)
-                            if jsp.count >= 2 then addStuckBlocker(jsp.pos); task.wait(0.2) end
+                            rememberStuck(stuckPoints, root.Position, target, "jump")
                             if stuckStreak >= 2 then wideMode = true end
                             task.wait(PATH_RETRY_DELAY)
                         end
@@ -2496,26 +2715,34 @@ local function startMovingTo(target)
                             stuckStreak += 1
                             rememberFailed(goal) -- avoid this side next time
 
-                            -- Fix31: remember WHERE it happened; a repeat at the same spot
-                            -- also drops a stuck zone the planner will route around.
-                            local sp = rememberStuck(stuckPoints, root.Position, target)
-                            if sp.count >= 2 then
-                                addStuckBlocker(sp.pos)
-                                task.wait(0.2) -- let the navigation mesh pick the zone up
+                            -- Record the estimated obstruction surface rather than blindly
+                            -- storing the character's current root position.
+                            local stuckWp = route[state.index]
+                            local estimatedPos = estimateStuckLocation(root, stuckWp, rayParams)
+                            local sp = rememberStuck(stuckPoints, estimatedPos, target)
+                            if routeType == "bypass" and state.bypassMemory then
+                                StuckMemory.recordBypassFailure(state.bypassMemory, state.bypassSide)
                             end
 
                             -- Squeeze past it: steer to a point SIDEWAYS of the stall rather
                             -- than at the blocked waypoint itself.
-                            local stuckWp = route[state.index]
                             if stuckWp then
                                 local aimAt = stuckWp.Position
+                                local preferredSide = StuckMemory.chooseBypassSide(sp)
                                 local bp = bypassPoint(sp, stuckWp.Position,
-                                    (sp.count % 2 == 1) and 1 or -1, target, getCharacter(),
+                                    preferredSide, target, getCharacter(),
                                     {root.Position.Y, target.Position.Y}, rayParams, stuckPoints)
                                 if bp then aimAt = bp end
                                 movementStatus = "Stuck - steering around obstacle"
-                                steerToward(hum, root, aimAt, gen, target, 2.5)
+                                local steered = steerToward(hum, root, aimAt, gen, target, 2.5)
                                 if gen ~= movementGeneration then break end
+                                if bp and targetIsValid(target) then
+                                    if steered then
+                                        StuckMemory.recordBypassSuccess(sp, preferredSide)
+                                    else
+                                        StuckMemory.recordBypassFailure(sp, preferredSide)
+                                    end
+                                end
                             end
 
                             -- Same place keeps blocking us: plan with a wider margin.
@@ -3291,7 +3518,6 @@ task.spawn(function()
     for s in pairs(Tracked) do removeESP(s) end
     pcall(function() idledConnection:Disconnect() end)
     pcall(function() if pathVizFolder then pathVizFolder:Destroy() end end)
-    pcall(function() if stuckZoneFolder then stuckZoneFolder:Destroy() end end)
     pcall(function() if navLinkFolder then navLinkFolder:Destroy() end end)
     pcall(function() ui.screen:Destroy() end)
 end)
