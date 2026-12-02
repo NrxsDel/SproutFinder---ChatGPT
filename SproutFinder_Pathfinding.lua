@@ -3,27 +3,8 @@
     SPROUT FINDER + HIVE CLAIMING + AUTO SERVER HOPPER
     Delta Android
 
-    Fix40: persistent target locking, classified failure history, safer dual-memory writes,
-           flower-top surface candidates, richer event context, and validated route-suffix reuse.
-    Fix33: navigation foundation refactor; native planner namespace + normalized route results.
-    Fix38: confidence-weighted spatial learning, verified stall observations,
-           successful-traversal feedback, soft route penalties, scored bypasses,
-           failed-side tracking, batched/backup JSON persistence, and recovery backoff.
-    Fix32: UI scope split to avoid Luau 200-local register limit. STUCK MEMORY.
-           Historical stall locations guide route selection; experimental client-side
-           PathfindingLink support remains for elevated Sprouts after failed approaches.
-           Legacy client-created PathfindingModifier blockers are disabled.
-    Fix30: (1) with StreamingEnabled the client asks the engine to stream the
-           area around a far destination (and around each chained hop) before
-           planning, because client paths only see streamed-in geometry;
-           (2) walking agents get a Water cost so dry routes are preferred;
-           (3) a path request now WAITS for the one in-flight compute instead of
-           failing "ComputeBusy" (a single slow long-range compute used to make
-           every other attempt fail for up to 5 s).
-    Fix29: adds a wall-clock ComputeAsync timeout, single-flight path requests,
-           mapped Blocked events for chained routes, verified jump landings,
-           3D target movement checks, and the configured retry delay.
-   
+    Fix41: adaptive character navigation, live waypoint learning, resilient sprout
+           detection, persistent farming lifecycle diagnostics, and safer memory handling.
 ]]
 
 --==================================================
@@ -90,15 +71,11 @@ local TARGET_REPATH_DISTANCE = 6
 local AGENT_RADIUS, AGENT_HEIGHT = 2, 5
 local AGENT_CAN_JUMP, AGENT_JUMP_HEIGHT, AGENT_MAX_SLOPE = true, 8, 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
-local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
-local SCRIPT_VERSION = "Fix40"
--- Fix40 changes:
---   * Locks onto a valid selected sprout until it is reached, invalidated, or manually stopped.
---   * Keeps navigation failures in the event history without automatically poisoning obstacle memory.
---   * Records confirmed arrivals only after the final proximity check.
---   * Uses flower-top surfaces as candidate navigation ground when geometrically appropriate.
---   * Uses safer primary/backup writes and exposes independent memory load/save status.
---   * Preserves separate failed/stuck and successful-route databases.
+local SETTINGS_DIR = "SproutFinder/Settings"
+local SETTINGS_FILE = SETTINGS_DIR .. "/Settings.json"
+local LEGACY_SETTINGS_FILE = "SproutFinder_FieldSettings.json"
+local SCRIPT_VERSION = "Fix41"
+-- Fix41 keeps Fix40 compatibility while making the movement profile adaptive.
 local SHOW_PATH_VISUAL = true
 local SCRIPT_URL = ""
 
@@ -154,10 +131,41 @@ local Navigation = {
     Recovery = {},
     Performance = {},
     State = {generation = 0, activeTarget = nil, lastResult = nil, attempt = 0},
+    Stats = {navigationAttempts=0, navigationFailures=0, navigationSuccesses=0,
+        sproutsBroken=0, collectionAttempts=0, collectionSuccesses=0, serverHops=0,
+        completedCycles=0,byField={},bySprout={},instanceIds=setmetatable({}, {__mode="k"}),nextInstanceId=0},
+    Farming = {state="SEARCHING", target=nil, reachedAt=0, lootStartedAt=0,
+        collectionVerified=false, lastStatus="Waiting for a sprout"},
+    Recovery = {LiveFailures={}, liveFailureLimit=256, liveFailureTTL=120},
 }
 
 -- Shared result contract for native and future custom planners. The legacy
 -- multi-return planner is adapted here so its behavior can be preserved.
+function Navigation.Stats.sproutKey(target)
+    if not target then return "Unknown_Sprout" end
+    local name, position = "Sprout", nil
+    pcall(function() name=target.Name; position=target.Position end)
+    if typeof(position) == "Vector3" then
+        -- Position-cell identity survives script restarts, unlike an Instance
+        -- counter. Bee Swarm sprouts are normally stationary during their life.
+        return string.format("%s@%d:%d:%d", tostring(name),
+            math.floor(position.X/8+0.5), math.floor(position.Y/5+0.5),
+            math.floor(position.Z/8+0.5))
+    end
+    return tostring(name) .. "@Unknown_Position"
+end
+function Navigation.Stats.increment(bucket,key,counter)
+    if type(key)~="string" or key=="" then key="Unknown" end
+    local group=Navigation.Stats[bucket]
+    if type(group)~="table" then group={}; Navigation.Stats[bucket]=group end
+    group[key]=group[key] or {}
+    group[key][counter]=(group[key][counter] or 0)+1
+    Navigation.Stats.dirty = true
+end
+function Navigation.Stats.markDirty()
+    Navigation.Stats.dirty = true
+end
+
 Navigation.Result = {}
 function Navigation.Result.fromLegacy(path, waypoints, reason, goal, tried, routeType)
     local success = path ~= nil and type(waypoints) == "table" and #waypoints >= 2
@@ -265,6 +273,11 @@ local function ensureFolder(path)
     end
     return true
 end
+local function fieldFileToken(name)
+    local token = tostring(name or "Unknown_Field"):gsub("[^%w%-_]", "_")
+    if token == "" then token = "Unknown_Field" end
+    return token
+end
 local function ensureMemoryFolders()
     local rootOK, rootErr = ensureFolder(SF_ROOT)
     if not rootOK then return false, rootErr end
@@ -272,8 +285,144 @@ local function ensureMemoryFolders()
     if not failedOK then return false, failedErr end
     local successOK, successErr = ensureFolder(SUCCESS_MEMORY_DIR)
     if not successOK then return false, successErr end
+    local settingsOK, settingsErr = ensureFolder(SETTINGS_DIR)
+    if not settingsOK then return false, settingsErr end
     return true
 end
+
+-- Farming/navigation counters persist independently of the two route databases.
+-- Per-sprout keys are session identities; field and global totals are durable.
+Navigation.Stats.fileName = SETTINGS_DIR .. "/FarmingStats_" .. tostring(PlaceId) .. ".json"
+Navigation.Stats.loadStatus = "Not loaded"
+Navigation.Stats.saveStatus = "Not saved"
+Navigation.Stats.saveScheduled = false
+function Navigation.Stats.load()
+    if type(isfileFunction) ~= "function" or type(readfileFunction) ~= "function" then
+        Navigation.Stats.loadStatus = "Filesystem read API unavailable"
+        return false
+    end
+    local function readCandidate(file)
+        local exists = false
+        local checkOK = pcall(function() exists = isfileFunction(file) == true end)
+        if not checkOK or not exists then return nil, "Missing" end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfileFunction(file)) end)
+        if not ok or type(data) ~= "table" or data.version ~= 1 or data.placeId ~= PlaceId
+            or type(data.totals) ~= "table" then return nil, "Invalid counter file" end
+        return data
+    end
+    local data, why = readCandidate(Navigation.Stats.fileName)
+    if not data then
+        local backup, backupWhy = readCandidate(Navigation.Stats.fileName .. ".bak")
+        if backup then
+            data = backup
+            Navigation.Stats.loadStatus = "Recovered backup"
+            warn("[Farming Stats] Primary counter file unavailable; recovered backup")
+        else
+            if why ~= "Missing" or backupWhy ~= "Missing" then
+                Navigation.Stats.loadStatus = "Load failed; original files preserved"
+                warn("[Farming Stats] Counter file could not be decoded; preserving both primary and backup")
+                return false
+            end
+            Navigation.Stats.loadStatus = "No saved counters"
+            return false
+        end
+    else
+        Navigation.Stats.loadStatus = "Loaded primary"
+    end
+    local function safeCount(v)
+        v = tonumber(v)
+        if not v or v ~= v or v < 0 or v == math.huge then return 0 end
+        return math.clamp(math.floor(v), 0, 2147483647)
+    end
+    local totals = data.totals
+    for _, key in ipairs({"navigationAttempts","navigationFailures","navigationSuccesses","sproutsBroken",
+        "collectionAttempts","collectionSuccesses","serverHops","completedCycles"}) do
+        Navigation.Stats[key] = safeCount(totals[key])
+    end
+    for _, bucketName in ipairs({"byField","bySprout"}) do
+        local source = type(data[bucketName]) == "table" and data[bucketName] or {}
+        local destination = Navigation.Stats[bucketName]
+        for key, counters in pairs(source) do
+            if type(key) == "string" and type(counters) == "table" then
+                local clean = {}
+                for counter, value in pairs(counters) do
+                    if type(counter) == "string" then clean[counter] = safeCount(value) end
+                end
+                destination[key] = clean
+            end
+        end
+    end
+    Navigation.Stats.dirty = false
+    return true
+end
+function Navigation.Stats.flush()
+    if not Navigation.Stats.dirty then return false end
+    if type(writefileFunction) ~= "function" then
+        Navigation.Stats.saveStatus = "Filesystem write API unavailable"
+        return false
+    end
+    local folderOK, folderErr = ensureFolder(SETTINGS_DIR)
+    if not folderOK then Navigation.Stats.saveStatus = "Settings folder unavailable: " .. tostring(folderErr); return false end
+    local totals = {}
+    for _, key in ipairs({"navigationAttempts","navigationFailures","navigationSuccesses","sproutsBroken",
+        "collectionAttempts","collectionSuccesses","serverHops","completedCycles"}) do
+        totals[key] = math.max(0, math.floor(tonumber(Navigation.Stats[key]) or 0))
+    end
+    local function cleanBucket(source)
+        local out = {}
+        for key, counters in pairs(source or {}) do
+            if type(key) == "string" and type(counters) == "table" then
+                out[key] = {}
+                for counter, value in pairs(counters) do
+                    if type(counter) == "string" then out[key][counter] = math.max(0, math.floor(tonumber(value) or 0)) end
+                end
+            end
+        end
+        return out
+    end
+    local okEncode, encoded = pcall(function()
+        return HttpService:JSONEncode({version=1,placeId=PlaceId,savedAt=os.time(),totals=totals,
+            byField=cleanBucket(Navigation.Stats.byField),bySprout=cleanBucket(Navigation.Stats.bySprout)})
+    end)
+    if not okEncode then Navigation.Stats.saveStatus = "Encoding failed"; return false end
+    local temp = Navigation.Stats.fileName .. ".tmp"
+    local okWrite, err = pcall(function() writefileFunction(temp, encoded) end)
+    if not okWrite then Navigation.Stats.saveStatus = "Temporary write failed: " .. tostring(err); return false end
+    if type(readfileFunction) == "function" then
+        local verifyOK, verify = pcall(function() return readfileFunction(temp) end)
+        if not verifyOK or verify ~= encoded then Navigation.Stats.saveStatus = "Temporary read-back failed"; return false end
+    end
+    if type(isfileFunction) == "function" and type(readfileFunction) == "function" then
+        local exists, old = false, nil
+        pcall(function() exists = isfileFunction(Navigation.Stats.fileName) == true end)
+        if exists then pcall(function() old = readfileFunction(Navigation.Stats.fileName) end) end
+        if type(old) == "string" then
+            local validOld = false
+            pcall(function() local d=HttpService:JSONDecode(old); validOld=type(d)=="table" and d.version==1 and d.placeId==PlaceId end)
+            if validOld then pcall(function() writefileFunction(Navigation.Stats.fileName .. ".bak", old) end) end
+        end
+    end
+    local okPrimary, primaryErr = pcall(function() writefileFunction(Navigation.Stats.fileName, encoded) end)
+    if okPrimary and type(readfileFunction) == "function" then
+        local verifyOK, verify = pcall(function() return readfileFunction(Navigation.Stats.fileName) end)
+        okPrimary = verifyOK and verify == encoded
+        if not okPrimary then primaryErr = "Primary read-back mismatch" end
+    end
+    if not okPrimary then Navigation.Stats.saveStatus = "Primary write failed: " .. tostring(primaryErr); return false end
+    Navigation.Stats.dirty = false
+    Navigation.Stats.saveStatus = "Saved and verified"
+    return true
+end
+function Navigation.Stats.scheduleSave()
+    Navigation.Stats.dirty = true
+    if Navigation.Stats.saveScheduled then return end
+    Navigation.Stats.saveScheduled = true
+    task.delay(8, function()
+        Navigation.Stats.saveScheduled = false
+        if isCurrentRun() and Navigation.Stats.dirty then Navigation.Stats.flush() end
+    end)
+end
+Navigation.Stats.load()
 
 --==================================================
 -- FIELD EXCLUSIONS
@@ -290,6 +439,10 @@ local function isExcludedField(n) return excludedFields[normalizeFieldName(n)] =
 --==================================================
 local function saveSettings()
     if not writefileFunction then return false end
+    local rootOK, rootErr = ensureFolder(SF_ROOT)
+    if not rootOK then warn("[Sprout Finder] Settings root unavailable:", rootErr); return false end
+    local folderOK, folderErr = ensureFolder(SETTINGS_DIR)
+    if not folderOK then warn("[Sprout Finder] Settings folder unavailable:", folderErr); return false end
     local sf, st = {}, {}
     for n, s in pairs(selectedFields) do
         if s and not isExcludedField(n) then table.insert(sf, n) end
@@ -310,11 +463,16 @@ end
 
 local function loadSettings()
     if not isfileFunction or not readfileFunction then return end
+    local sourceFile = SETTINGS_FILE
     local exists = false
-    pcall(function() exists = isfileFunction(SETTINGS_FILE) == true end)
+    pcall(function() exists = isfileFunction(sourceFile) == true end)
+    if not exists then
+        sourceFile = LEGACY_SETTINGS_FILE
+        pcall(function() exists = isfileFunction(sourceFile) == true end)
+    end
     if not exists then return end
     local ok, settings = pcall(function()
-        return HttpService:JSONDecode(readfileFunction(SETTINGS_FILE))
+        return HttpService:JSONDecode(readfileFunction(sourceFile))
     end)
     if not ok or type(settings) ~= "table" then
         notify("Saved settings could not be loaded.")
@@ -497,6 +655,11 @@ local function getSproutField(pos)
     end
     return best or "Unknown"
 end
+local function getMemoryField(pos)
+    local field=getSproutField(pos)
+    return field == "Unknown" and "Unknown_Field" or field
+end
+loadFieldZones()
 local function isFieldSelected(n) return allFieldsSelected or selectedFields[n] == true end
 
 -- Fix22: return the field zone object for a sprout
@@ -511,7 +674,14 @@ end
 --==================================================
 -- SPROUT DETECTION
 --==================================================
-local function isSprout(o) return o:IsA("BasePart") and o:FindFirstChild("GrowthStep") ~= nil end
+local function isSprout(o)
+    if not o or not o:IsA("BasePart") then return false end
+    local growth = o:FindFirstChild("GrowthStep")
+    if not growth then return false end
+    -- GrowthStep is a replicated value object in the live Sprout instance.
+    -- Do not depend on its Value being available during the first replication frame.
+    return growth:IsA("ValueBase")
+end
 local function getBillboardText(s)
     local gp = s:FindFirstChild("GuiPos"); local g = gp and gp:FindFirstChild("Gui")
     local f = g and g:FindFirstChild("Frame"); local l = f and f:FindFirstChild("TextLabel")
@@ -620,6 +790,8 @@ local function getPriorityIndex(t)
     return math.huge
 end
 local function chooseTarget()
+    Navigation.Farming.reconcileTarget()
+    if Navigation.Farming.state == "COLLECTING" then return nil end
     if not updateHiveOwnership() then return nil end
     -- Keep the target lock through brief character/respawn gaps. A valid selected
     -- target remains the pursuit target even if another higher-priority sprout appears.
@@ -652,13 +824,21 @@ local function removeESP(s)
     Tracked[s] = nil
 end
 local function createESP(s, field, type_)
-    if Tracked[s] or not isSprout(s) then return end
+    if not isSprout(s) then return end
+    local old = Tracked[s]
+    if old and old.highlight and old.highlight.Parent and old.billboard and old.billboard.Parent
+        and old.label and old.label.Parent then
+        old.field, old.type = field, type_
+        return
+    end
+    if old then removeESP(s) end
+    local h, b
     local ok, result = pcall(function()
-        local h = Instance.new("Highlight")
+        h = Instance.new("Highlight")
         h.Adornee = s; h.FillColor = ESP_COLOR; h.OutlineColor = Color3.new(1,1,1)
         h.FillTransparency = 0.65; h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         h.Parent = s
-        local b = Instance.new("BillboardGui")
+        b = Instance.new("BillboardGui")
         b.Adornee = s; b.Size = UDim2.fromOffset(250, 105)
         b.StudsOffset = Vector3.new(0, 4, 0); b.AlwaysOnTop = true; b.Parent = s
         local l = Instance.new("TextLabel")
@@ -668,7 +848,12 @@ local function createESP(s, field, type_)
         l.Parent = b
         Tracked[s] = {highlight=h, billboard=b, label=l, field=field, type=type_}
     end)
-    if not ok then warn("[Sprout Finder] ESP error:", result) end
+    if not ok then
+        pcall(function() if h then h:Destroy() end end)
+        pcall(function() if b then b:Destroy() end end)
+        Tracked[s] = nil
+        warn("[Sprout Finder] ESP creation will retry on next scan:", result)
+    end
 end
 local function updateESP(s, d)
     if not s.Parent then removeESP(s); return end
@@ -686,9 +871,16 @@ local function scan()
             local m = isFieldSelected(f) and isTypeSelected(t)
             if m then
                 found = true
-                if not Tracked[o] then createESP(o, f, t) end
                 local d = Tracked[o]
-                if d then d.field, d.type = f, t; updateESP(o, d) end
+                if not d or not d.highlight or not d.highlight.Parent
+                    or not d.billboard or not d.billboard.Parent or not d.label or not d.label.Parent then
+                    createESP(o, f, t)
+                    d = Tracked[o]
+                end
+                if d then
+                    d.field, d.type = f, t
+                    pcall(updateESP, o, d)
+                end
             else removeESP(o) end
         end
     end
@@ -697,6 +889,27 @@ local function scan()
     end
     return found
 end
+
+-- Event-driven discovery complements the periodic reconciliation scan. A sprout
+-- may replicate before GrowthStep; the child event schedules a fresh recognition pass.
+local sproutScanQueued = false
+local function queueSproutReconcile()
+    if sproutScanQueued then return end
+    sproutScanQueued = true
+    task.defer(function()
+        sproutScanQueued = false
+        if isCurrentRun() then pcall(scan) end
+    end)
+end
+SproutFolder.ChildAdded:Connect(function(child)
+    queueSproutReconcile()
+    child.ChildAdded:Connect(function(descendant)
+        if descendant.Name == "GrowthStep" then queueSproutReconcile() end
+    end)
+end)
+SproutFolder.DescendantAdded:Connect(function(descendant)
+    if descendant.Name == "GrowthStep" then queueSproutReconcile() end
+end)
 
 --==================================================
 -- ROUTE VISUALISATION
@@ -752,10 +965,29 @@ end
 local function stopMovement()
     clearPathViz(); movementGeneration += 1
     currentTarget, pursuitTarget, movementStatus = nil, nil, "Idle"
+    if Navigation.Farming.state == "NAVIGATING" then Navigation.Farming.state = "SEARCHING" end
     local h, r = getHumanoid(), getRoot()
     if h and r then pcall(function() h:MoveTo(r.Position) end) end
 end
 local function targetIsValid(t) return t ~= nil and t.Parent == SproutFolder and isSprout(t) end
+
+function Navigation.Farming.reconcileTarget()
+    local farm=Navigation.Farming
+    if farm.state == "BREAKING" and farm.target and not targetIsValid(farm.target) then
+        Navigation.Stats.sproutsBroken += 1 -- observed disappearance after confirmed arrival
+        Navigation.Stats.scheduleSave()
+        Navigation.Stats.increment("byField",farm.targetField or "Unknown_Field","sproutsBroken")
+        Navigation.Stats.increment("bySprout",farm.targetStatKey or "Unknown_Sprout","sproutsBroken")
+        Navigation.Stats.collectionAttempts += 1
+        Navigation.Stats.scheduleSave()
+        Navigation.Stats.increment("byField",farm.targetField or "Unknown_Field","collectionAttempts")
+        Navigation.Stats.increment("bySprout",farm.targetStatKey or "Unknown_Sprout","collectionAttempts")
+        farm.state="COLLECTING"
+        farm.lootStartedAt=os.clock()
+        farm.collectionVerified=false
+        farm.lastStatus="Reached sprout disappeared; allowing loot collection time"
+    end
+end
 
 --==================================================
 -- PATHFINDING
@@ -788,9 +1020,139 @@ local WIDE_AGENT = {
 local USE_CLIENT_LINKS = true    -- experimental: client-side PathfindingLink for elevated Sprouts
 local navLinkFolder = nil
 
+-- Bee Swarm exposes character movement statistics in its player-facing UI in
+-- some client builds. UI hierarchy is not a stable public API, so this reader is
+-- deliberately optional: it accepts only exact stat-name matches and falls back
+-- to the live Humanoid physics properties when no trustworthy value is present.
+local function normalizeStatName(value)
+    return tostring(value or ""):lower():gsub("[^%w]", "")
+end
+local function parseStatNumber(value)
+    if type(value) == "number" then
+        if value == value and value > 0 and value < 10000 then return value end
+        return nil
+    end
+    if type(value) ~= "string" then return nil end
+    local number = tonumber(value) or tonumber(value:match("[%+%-]?%d+%.?%d*"))
+    if number and number == number and number > 0 and number < 10000 then return number end
+    return nil
+end
+function Navigation.Movement.readBeeSwarmStats(force)
+    local profile = Navigation.Movement.profile or {}
+    local now = os.clock()
+    if not force and profile.gameStatsScannedAt and now-profile.gameStatsScannedAt < 1.5 then
+        return profile.gameStatSpeed, profile.gameStatJumpPower
+    end
+    profile.gameStatsScannedAt = now
+    local speed, jump = nil, nil
+    local speedNames = {movespeed=true, movementspeed=true}
+    local jumpNames = {jumppower=true, jumpstrength=true}
+    local roots = {}
+    if Player then table.insert(roots, Player) end
+    local character = getCharacter()
+    if character then table.insert(roots, character) end
+    local playerGui = Player and Player:FindFirstChildOfClass("PlayerGui")
+    if playerGui then table.insert(roots, playerGui) end
+    local function accept(name, value)
+        local normalized = normalizeStatName(name)
+        local n = parseStatNumber(value)
+        if not n then return end
+        if speedNames[normalized] and not speed then speed = n end
+        if jumpNames[normalized] and not jump then jump = n end
+    end
+    for _, root in ipairs(roots) do
+        if root then
+            for name, value in pairs(root:GetAttributes()) do accept(name, value) end
+            for _, item in ipairs(root:GetDescendants()) do
+                local value
+                if item:IsA("NumberValue") or item:IsA("IntValue") or item:IsA("StringValue") then
+                    value = item.Value
+                    accept(item.Name, value)
+                elseif item:IsA("TextLabel") or item:IsA("TextButton") then
+                    local textValue = item.Text
+                    local name = normalizeStatName(item.Name)
+                    if speedNames[name] then accept(item.Name, textValue)
+                    elseif jumpNames[name] then accept(item.Name, textValue)
+                    else
+                        local lower = tostring(textValue):lower()
+                        if lower:find("movement%s*speed") then accept("MovementSpeed", textValue) end
+                        if lower:find("jump%s*power") then accept("JumpPower", textValue) end
+                    end
+                end
+                if speed and jump then break end
+            end
+        end
+        if speed and jump then break end
+    end
+    profile.gameStatSpeed, profile.gameStatJumpPower = speed, jump
+    Navigation.Movement.profile = profile
+    return speed, jump
+end
+function Navigation.Movement.refresh(hum)
+    hum = hum or getHumanoid()
+    local profile = Navigation.Movement.profile or {}
+    local speed, jumpHeight, jumpPower = 16, 7, 50
+    local gameSpeed, gameJump = Navigation.Movement.readBeeSwarmStats(false)
+    if hum then
+        pcall(function() speed = math.max(1, tonumber(hum.WalkSpeed) or speed) end)
+        pcall(function()
+            if hum.UseJumpPower then
+                jumpPower = math.max(0, tonumber(hum.JumpPower) or jumpPower)
+                local gravity = math.max(1, workspace.Gravity)
+                jumpHeight = (jumpPower * jumpPower) / (2 * gravity)
+            else
+                jumpHeight = math.max(0, tonumber(hum.JumpHeight) or jumpHeight)
+                jumpPower = math.sqrt(2 * math.max(1, workspace.Gravity) * jumpHeight)
+            end
+        end)
+    end
+    -- Prefer an exact Bee Swarm stat surfaced by the client UI/attributes when
+    -- available; otherwise use the live Humanoid values. The physical Humanoid
+    -- remains the fallback and the observed jump height caps optimistic estimates.
+    if gameSpeed then speed = gameSpeed end
+    if gameJump then
+        jumpPower = gameJump
+        jumpHeight = (jumpPower * jumpPower) / (2 * math.max(1, workspace.Gravity))
+    end
+    local usableJump = math.clamp(jumpHeight * 0.82, 1, 18)
+    if profile.observedJumpHeight and profile.observedJumpHeight > 0 then
+        usableJump = math.min(usableJump, profile.observedJumpHeight * 1.10)
+    end
+    local spacing = math.clamp(10 - speed * 0.22, 4, 8)
+    local prepDistance = math.clamp(3.5 + speed * 0.20, 4, 12)
+    profile.speed, profile.jumpPower, profile.jumpHeight = speed, jumpPower, jumpHeight
+    profile.speedSource = gameSpeed and "Bee Swarm stat" or "Humanoid.WalkSpeed"
+    profile.jumpSource = gameJump and "Bee Swarm stat" or
+        (hum and hum.UseJumpPower and "Humanoid.JumpPower" or "Humanoid.JumpHeight")
+    profile.canJump = jumpHeight >= 2.5 and jumpPower > 0
+    profile.agentJumpHeight, profile.waypointSpacing = usableJump, spacing
+    profile.jumpPreparationDistance = prepDistance
+    profile.updatedAt = os.clock()
+    Navigation.Movement.profile = profile
+    return profile
+end
+function Navigation.Movement.observeJump(rise)
+    if type(rise) ~= "number" or rise ~= rise or rise <= 0 or rise > 40 then return end
+    local profile = Navigation.Movement.profile or Navigation.Movement.refresh()
+    local previous = tonumber(profile.observedJumpHeight)
+    profile.observedJumpHeight = previous and (previous * 0.65 + rise * 0.35) or rise
+    profile.updatedAt = os.clock()
+end
+
 local function createPath(settings)
-    -- Fix38 intentionally avoids client-created PathfindingModifier blockers.
-    return PathfindingService:CreatePath(settings or STRICT_AGENT)
+    -- Clone static presets and adapt them to the current Humanoid capabilities.
+    -- AgentJumpHeight is a planner constraint, not a command that changes physics.
+    local profile = Navigation.Movement.refresh()
+    local source = settings or STRICT_AGENT
+    local dynamic = {}
+    for key, value in pairs(source) do dynamic[key] = value end
+    dynamic.AgentCanJump = source.AgentCanJump ~= false and profile.canJump
+    -- All agent sizes use the same current physical jump envelope; preset tiers
+    -- still vary radius/height/spacing, but cannot impose stale fixed jump limits.
+    dynamic.AgentJumpHeight = math.max(1, profile.agentJumpHeight)
+    dynamic.WaypointSpacing = math.min(tonumber(source.WaypointSpacing) or profile.waypointSpacing,
+        profile.waypointSpacing)
+    return PathfindingService:CreatePath(dynamic)
 end
 local function flatDistance(a, b) return Vector3.new(a.X-b.X, 0, a.Z-b.Z).Magnitude end
 local function isAtSprout(root, target)
@@ -927,9 +1289,12 @@ local function directApproach(sprout, params, gen)
     if not hum or not root then return false end
     local targetXZ = Vector3.new(sprout.Position.X, root.Position.Y, sprout.Position.Z)
     local startedAt = os.clock()
+    local movementProfile = Navigation.Movement.refresh(hum)
+    local directDistance = flatDistance(root.Position, sprout.Position)
+    local directTimeout = math.clamp(directDistance / math.max(4, movementProfile.speed) * 2.2 + 1.0, 3.0, 9.0)
     local lastPos, lastProgressAt, lastJumpAt = root.Position, os.clock(), 0
     local trace, lastTracePos = {root.Position}, root.Position
-    while os.clock() - startedAt < DIRECT_APPROACH_TIMEOUT do
+    while os.clock() - startedAt < directTimeout do
         if gen ~= movementGeneration or not isCurrentRun() then return false end
         if not targetIsValid(sprout) or not root.Parent or hum.Health <= 0 then return false end
         local pos = root.Position
@@ -943,17 +1308,21 @@ local function directApproach(sprout, params, gen)
         end
         targetXZ = Vector3.new(sprout.Position.X, pos.Y, sprout.Position.Z)
         hum:MoveTo(targetXZ)
-        if os.clock() - lastProgressAt > 0.65
-            and os.clock() - lastJumpAt > 0.8
+        movementProfile = Navigation.Movement.refresh(hum)
+        local stallThreshold = math.clamp(0.95 - movementProfile.speed * 0.025, 0.40, 0.85)
+        if os.clock() - lastProgressAt > stallThreshold
+            and os.clock() - lastJumpAt > math.clamp(1.0 - movementProfile.speed * 0.01, 0.55, 0.9)
             and hum.FloorMaterial ~= Enum.Material.Air then
             local to = Vector3.new(sprout.Position.X - pos.X, 0, sprout.Position.Z - pos.Z)
             if to.Magnitude > 0.1 then
                 local dir = to.Unit
-                local low = workspace:Raycast(pos + Vector3.new(0, -1.2, 0), dir * 4, params)
-                local mid = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), dir * 4, params)
-                local high = workspace:Raycast(pos + Vector3.new(0, 3.0, 0), dir * 4, params)
+                local probeDistance = math.clamp(movementProfile.speed * 0.25, 4, 10)
+                local landingDistance = math.clamp(movementProfile.speed * 0.30, 5, 10)
+                local low = workspace:Raycast(pos + Vector3.new(0, -1.2, 0), dir * probeDistance, params)
+                local mid = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), dir * probeDistance, params)
+                local high = workspace:Raycast(pos + Vector3.new(0, 3.0, 0), dir * probeDistance, params)
                 local landing = workspace:Raycast(
-                    pos + dir * 5 + Vector3.new(0, 5, 0), Vector3.new(0, -14, 0), params)
+                    pos + dir * landingDistance + Vector3.new(0, 5, 0), Vector3.new(0, -14, 0), params)
                 if low and not mid and not high and landing
                     and landing.Position.Y >= pos.Y - 7
                     and landing.Position.Y <= pos.Y + 3.5 then
@@ -1697,11 +2066,12 @@ monitorAuxJump = function(hum,root,referencePos,target,gen,source)
     end
     task.spawn(function()
         local sawAir=false
+        local peakY=before.Y
         local deadline=os.clock()+JUMP_MAX_HOLD_TIME+JUMP_CONFIRM_TIMEOUT
         while os.clock()<deadline and gen==movementGeneration and isCurrentRun()
             and root.Parent and targetIsValid(target) do
             local airborne=hum.FloorMaterial==Enum.Material.Air
-            if airborne then sawAir=true end
+            if airborne then sawAir=true; peakY=math.max(peakY,root.Position.Y) end
             if sawAir and not airborne then break end
             task.wait(0.05)
         end
@@ -1720,6 +2090,7 @@ monitorAuxJump = function(hum,root,referencePos,target,gen,source)
             return
         end
         local after=root.Position
+        Navigation.Movement.observeJump(peakY-before.Y)
         if (referencePos-before).Magnitude-(referencePos-after).Magnitude<JUMP_MIN_PROGRESS then
             if memory and memory.recordEvent then
                 memory.recordEvent("JumpProgressFailed",after,target,source)
@@ -1893,6 +2264,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
     local jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
     local jumpCompleted, jumpAttempts = false, 0
     local jumpFrom, jumpAirAt, jumpNextAttemptAt = nil, 0, 0
+    local jumpPeakY = 0
     local jumpIssued = false
     local blockedIndex, blockedConnections = nil, {}
 
@@ -1935,6 +2307,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
             jumpIndex, jumpStartedAt, jumpSawAir = nil, 0, false
             jumpCompleted, jumpAttempts = false, 0
             jumpFrom, jumpAirAt, jumpNextAttemptAt = nil, 0, 0
+            jumpPeakY = 0
             jumpIssued = false
             bestWaypointDistance = route[i] and (root.Position - route[i].Position).Magnitude or math.huge
             lp, lprog, tier = root.Position, os.clock(), 0
@@ -1944,7 +2317,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
 
     local function reachedWaypoint(i, p)
         local w = route[i]
-        local speed = math.max(hum.WalkSpeed, 8)
+        local speed = math.max(Navigation.Movement.refresh(hum).speed, 8)
         local reach = math.max(WAYPOINT_REACHED_DISTANCE, speed * 0.12)
         if i == #route then reach = math.min(reach, math.max(2.5, TARGET_REACHED_DISTANCE * 0.4)) end
         local ht = (i == #route) and 5 or 8
@@ -1962,8 +2335,9 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
     end
 
     local function safeRecoveryJump(wp, pos)
+        local profile = Navigation.Movement.refresh(hum)
         local to = Vector3.new(wp.Position.X - pos.X, 0, wp.Position.Z - pos.Z)
-        if to.Magnitude < 0.1 then return false end
+        if to.Magnitude < 0.1 or to.Magnitude > profile.jumpPreparationDistance + 8 then return false end
         local dir = to.Unit
         local low = workspace:Raycast(pos + Vector3.new(0, -1.2, 0), dir * 4, params)
         local mid = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), dir * 4, params)
@@ -2043,7 +2417,9 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
 
         if wp.Action == Enum.PathWaypointAction.Jump and not jumpCompleted then
             local wf = flatDistance(pos, wp.Position)
-            if jumpIndex ~= index and (wf <= JUMP_TRIGGER_DISTANCE or reachedWaypoint(index, pos)) then
+            local movementProfile = Navigation.Movement.refresh(hum)
+            local jumpPreparationDistance = movementProfile.jumpPreparationDistance
+            if jumpIndex ~= index and (wf <= jumpPreparationDistance or reachedWaypoint(index, pos)) then
                 jumpIndex, jumpStartedAt, jumpSawAir = index, now, false
                 jumpAttempts, jumpNextAttemptAt = 0, 0
                 jumpFrom, jumpAirAt = nil, 0
@@ -2051,11 +2427,13 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
             end
             if jumpIndex == index then
                 if jumpIssued and hum.FloorMaterial == Enum.Material.Air then
+                    jumpPeakY = math.max(jumpPeakY, pos.Y)
                     if not jumpSawAir then jumpSawAir, jumpAirAt = true, now end
                     if now - jumpAirAt >= JUMP_MAX_HOLD_TIME then
                         return finish(false, "Jump failed")
                     end
                 elseif jumpSawAir then
+                    if jumpFrom then Navigation.Movement.observeJump(jumpPeakY - jumpFrom.Y) end
                     if jumpLandingConfirmed(route, index, pos, jumpFrom) then
                         jumpCompleted = true
                     else
@@ -2089,6 +2467,7 @@ local function followRoute(hum, root, route, gen, target, state, pathObject)
                     and (jumpAttempts == 0 or now - jumpStartedAt >= JUMP_RETRY_INTERVAL) then
                     jumpAttempts += 1
                     jumpFrom, jumpStartedAt = pos, now
+                    jumpPeakY = pos.Y
                     jumpNextAttemptAt = now + JUMP_CONFIRM_TIMEOUT
                     jumpIssued = triggerJump(hum)
                     if not jumpIssued then
@@ -2229,6 +2608,11 @@ local function runDiagnosis()
             flatDistance(root.Position, tgt.Position)))
         sflog("INFO", string.format("status=%s floor=%s",
             movementStatus, tostring(hum.FloorMaterial)))
+        local movementProfile = Navigation.Movement.refresh(hum)
+        sflog("INFO", string.format("movementProfile: speed=%.2f (%s) jumpPower=%.2f (%s) estimatedHeight=%.2f agentJump=%.2f spacing=%.2f",
+            movementProfile.speed, tostring(movementProfile.speedSource), movementProfile.jumpPower,
+            tostring(movementProfile.jumpSource), movementProfile.jumpHeight,
+            movementProfile.agentJumpHeight, movementProfile.waypointSpacing))
         local diagZone = getFieldZoneForSprout(tgt)
         sflog("INFO", string.format("field=%s elevated=%s",
             diagZone and diagZone.name or "unknown",
@@ -2391,6 +2775,7 @@ function StuckMemory.encode(points)
                 time=point.time, lastSuccess=tonumber(point.lastSuccess) or 0,
                 targetKey=type(point.targetKey)=="string" and point.targetKey or "Unknown",
                 observationKind=type(point.observationKind)=="string" and point.observationKind or "stall",
+                field=type(point.field)=="string" and point.field or "Unknown_Field",
                 sideFailures={left=sideRecord(sides.left),right=sideRecord(sides.right)},
                 lastBypassSide=point.lastBypassSide == 1 and 1 or (point.lastBypassSide == -1 and -1 or 0),
             })
@@ -2407,11 +2792,68 @@ function StuckMemory.encode(points)
                 targetKey=tostring(event.targetKey or "Unknown"),detail=tostring(event.detail or ""),
                 grounded=event.grounded == true, humanoidState=tostring(event.humanoidState or "Unknown"),
                 dx=tonumber(event.dx) or 0,dy=tonumber(event.dy) or 0,dz=tonumber(event.dz) or 0,
-                attempt=math.max(0,math.floor(tonumber(event.attempt) or 0))})
+                attempt=math.max(0,math.floor(tonumber(event.attempt) or 0)),
+                field=type(event.field)=="string" and event.field or "Unknown_Field"})
         end
     end
-    return HttpService:JSONEncode({version=4,placeId=PlaceId,savedAt=os.time(),points=records,events=events})
+    return HttpService:JSONEncode({version=5,placeId=PlaceId,savedAt=os.time(),points=records,events=events})
 end
+function StuckMemory.flushFieldShards()
+    if type(writefileFunction) ~= "function" then return false end
+    local groups = {}
+    for _, point in ipairs(StuckMemory.points) do
+        local field = type(point.field)=="string" and point.field or "Unknown_Field"
+        groups[field] = groups[field] or {points={},events={}}
+        table.insert(groups[field].points, point)
+    end
+    for _, event in ipairs(StuckMemory.events or {}) do
+        local field = type(event.field)=="string" and event.field or "Unknown_Field"
+        groups[field] = groups[field] or {points={},events={}}
+        table.insert(groups[field].events,event)
+    end
+    for field, group in pairs(groups) do
+        local records = {}
+        for _, point in ipairs(group.points) do
+            if typeof(point.pos)=="Vector3" then
+                table.insert(records,{x=point.pos.X,y=point.pos.Y,z=point.pos.Z,
+                    count=point.count or 1,failures=point.failures or point.count or 1,
+                    successes=point.successes or 0,confidence=point.confidence or 0.25,
+                    time=point.time or os.time(),lastSuccess=point.lastSuccess or 0,
+                    targetKey=point.targetKey or "Unknown",observationKind=point.observationKind or "stall",
+                    field=field,sideFailures=point.sideFailures or {},lastBypassSide=point.lastBypassSide or 0})
+            end
+        end
+        local events = {}
+        for _, event in ipairs(group.events) do
+            if typeof(event.pos)=="Vector3" then
+                table.insert(events,{kind=event.kind,x=event.pos.X,y=event.pos.Y,z=event.pos.Z,
+                    tx=event.tx or 0,ty=event.ty or 0,tz=event.tz or 0,time=event.time or os.time(),
+                    count=event.count or 1,targetKey=event.targetKey or "Unknown",detail=event.detail or "",
+                    grounded=event.grounded==true,humanoidState=event.humanoidState or "Unknown",
+                    dx=event.dx or 0,dy=event.dy or 0,dz=event.dz or 0,attempt=event.attempt or 0,field=field})
+            end
+        end
+        local encoded = HttpService:JSONEncode({version=5,placeId=PlaceId,field=field,
+            savedAt=os.time(),points=records,events=events})
+        local file = FAILED_MEMORY_DIR .. "/" .. fieldFileToken(field) .. "_" .. tostring(PlaceId) .. ".json"
+        local backup = file .. ".bak"
+        local ok = pcall(function()
+            local exists=false
+            if type(isfileFunction)=="function" then exists=isfileFunction(file)==true end
+            if exists and type(readfileFunction)=="function" then
+                local old=readfileFunction(file)
+                local valid=false
+                pcall(function() local d=HttpService:JSONDecode(old); valid=type(d)=="table" and d.placeId==PlaceId and type(d.points)=="table" end)
+                if valid then writefileFunction(backup,old) end
+            end
+            writefileFunction(file,encoded)
+            if type(readfileFunction)=="function" and readfileFunction(file)~=encoded then error("field shard read-back mismatch") end
+        end)
+        if not ok then warn("[Stuck Memory] Field shard save failed:",field) end
+    end
+    return true
+end
+
 function StuckMemory.flush()
     if not StuckMemory.dirty then return false end
     if type(writefileFunction) ~= "function" then StuckMemory.saveStatus="writefile unavailable"; return false end
@@ -2448,7 +2890,7 @@ function StuckMemory.flush()
                 local decoded = HttpService:JSONDecode(oldData)
                 validOld = type(decoded) == "table" and decoded.placeId == PlaceId
                     and type(decoded.points) == "table"
-                    and (decoded.version == 1 or decoded.version == 2 or decoded.version == 3 or decoded.version == 4)
+                    and (decoded.version == 1 or decoded.version == 2 or decoded.version == 3 or decoded.version == 4 or decoded.version == 5)
             end)
             if validOld then
                 local backupOK = pcall(function() writefileFunction(StuckMemory.backupFileName, oldData) end)
@@ -2468,7 +2910,9 @@ function StuckMemory.flush()
     end
     if primaryOK then
         StuckMemory.dirty=false
-        StuckMemory.saveStatus = type(readfileFunction) == "function" and "Saved and verified" or "Saved; read-back unavailable"
+        local shardsOK = StuckMemory.flushFieldShards()
+        StuckMemory.saveStatus = (type(readfileFunction) == "function" and "Saved and verified" or "Saved; read-back unavailable")
+            .. (shardsOK and "; field shards updated" or "; field shard warning")
         return true
     end
     StuckMemory.saveStatus="Primary save failed"
@@ -2503,7 +2947,7 @@ function StuckMemory.decodeFile(fileName)
     if not existsOK or not exists then return nil,"Missing" end
     local ok,data=pcall(function() return HttpService:JSONDecode(readfileFunction(fileName)) end)
     if not ok then return nil,"Invalid JSON" end
-    if type(data)~="table" or (data.version~=1 and data.version~=2 and data.version~=3 and data.version~=4)
+    if type(data)~="table" or (data.version~=1 and data.version~=2 and data.version~=3 and data.version~=4 and data.version~=5)
         or data.placeId~=PlaceId or type(data.points)~="table" then return nil,"Invalid schema or PlaceId" end
     return data
 end
@@ -2516,15 +2960,41 @@ function StuckMemory.load()
             StuckMemory.loadStatus = "Recovered backup"
             warn("[Stuck Memory] Primary unavailable ("..tostring(why).."); recovered from backup")
         else
-            -- One-time compatibility migration from the Fix36-Fix38 root files.
+            local tempData = StuckMemory.decodeFile(StuckMemory.fileName .. ".tmp")
+            if tempData then
+                data=tempData
+                StuckMemory.loadStatus="Recovered validated temporary file"
+                StuckMemory.dirty=true
+            end
+            -- Recover field-sharded Fix41 databases if the aggregate file is missing/corrupt.
+            local shardPoints, shardEvents, shardFound = {}, {}, false
+            local shardFields = {"Unknown_Field"}
+            for _, zone in ipairs(fieldZones or {}) do table.insert(shardFields, zone.name) end
+            if not data then for _, field in ipairs(shardFields) do
+                local shardName = FAILED_MEMORY_DIR .. "/" .. fieldFileToken(field) .. "_" .. tostring(PlaceId) .. ".json"
+                local shardData, shardWhy = StuckMemory.decodeFile(shardName)
+                if not shardData then shardData = StuckMemory.decodeFile(shardName .. ".bak") end
+                if shardData then
+                    shardFound = true
+                    for _, rec in ipairs(shardData.points or {}) do table.insert(shardPoints,rec) end
+                    for _, ev in ipairs(shardData.events or {}) do table.insert(shardEvents,ev) end
+                end
+            end
+            end
+            if shardFound and not data then
+                data = {version=5,placeId=PlaceId,points=shardPoints,events=shardEvents}
+                StuckMemory.loadStatus = "Recovered field shards; aggregate migration pending"
+                StuckMemory.dirty = true
+            end
+            -- One-time compatibility migration from the Fix36-Fix40 root files.
             local legacy, legacyWhy = StuckMemory.decodeFile(StuckMemory.legacyFileName)
             if not legacy then legacy = StuckMemory.decodeFile(StuckMemory.legacyBackupFileName) end
-            if legacy then
+            if not data and legacy then
                 data = legacy
                 StuckMemory.loadStatus = "Loaded legacy; migration pending"
                 warn("[Stuck Memory] Loaded legacy memory; it will migrate to the new folder on save")
                 StuckMemory.dirty = true
-            elseif why ~= "Missing" or backupWhy ~= "Missing" or legacyWhy ~= "Missing" then
+            elseif not data and (why ~= "Missing" or backupWhy ~= "Missing" or legacyWhy ~= "Missing") then
                 StuckMemory.loadStatus = "Load failed; source preserved; session-only"
                 warn("[Stuck Memory] Existing memory could not be decoded; preserved source files and started session-only")
             end
@@ -2559,6 +3029,7 @@ function StuckMemory.load()
                 targetKey=type(record.targetKey)=="string" and record.targetKey or "Unknown",
                 observationKind=type(record.observationKind)=="string" and record.observationKind
                     or (data.version == 1 and "legacy" or "stall"),
+                field=type(record.field)=="string" and record.field or "Unknown_Field",
                 sideFailures={left=readSide(sides.left),right=readSide(sides.right)},
                 lastBypassSide=record.lastBypassSide == 1 and 1 or (record.lastBypassSide == -1 and -1 or 0),
             })
@@ -2577,7 +3048,8 @@ function StuckMemory.load()
                     targetKey=tostring(event.targetKey or "Unknown"),detail=tostring(event.detail or ""),
                     grounded=event.grounded == true,humanoidState=tostring(event.humanoidState or "Unknown"),
                     dx=tonumber(event.dx) or 0,dy=tonumber(event.dy) or 0,dz=tonumber(event.dz) or 0,
-                    attempt=math.max(0,math.floor(tonumber(event.attempt) or 0))})
+                    attempt=math.max(0,math.floor(tonumber(event.attempt) or 0)),
+                    field=type(event.field)=="string" and event.field or "Unknown_Field"})
             end
         end
     end
@@ -2613,7 +3085,7 @@ function SuccessfulRoutes.load()
         local okExists = pcall(function() exists = isfileFunction(name) == true end)
         if not okExists or not exists then return nil, "Missing" end
         local ok, data = pcall(function() return HttpService:JSONDecode(readfileFunction(name)) end)
-        if not ok or type(data) ~= "table" or data.version ~= 1 or data.placeId ~= PlaceId
+        if not ok or type(data) ~= "table" or (data.version ~= 1 and data.version ~= 2) or data.placeId ~= PlaceId
             or type(data.routes) ~= "table" then return nil, "Invalid JSON/schema" end
         return data
     end
@@ -2621,8 +3093,36 @@ function SuccessfulRoutes.load()
     if not data then
         local backup, backupWhy = read(SuccessfulRoutes.backupFileName)
         if backup then data = backup; SuccessfulRoutes.loadStatus = "Recovered backup"
-        else SuccessfulRoutes.loadStatus = (why == "Missing" and backupWhy == "Missing")
-            and "No saved routes yet" or "Load failed; source preserved"; return {} end
+        else
+            local tempData = read(SuccessfulRoutes.fileName .. ".tmp")
+            if tempData then
+                data=tempData
+                SuccessfulRoutes.loadStatus="Recovered validated temporary file"
+                SuccessfulRoutes.dirty=true
+            end
+            local shardRoutes, shardFound = {}, false
+            local shardFields = {"Unknown_Field"}
+            for _, zone in ipairs(fieldZones or {}) do table.insert(shardFields,zone.name) end
+            if not data then for _, field in ipairs(shardFields) do
+                local shardName=SUCCESS_MEMORY_DIR .. "/" .. fieldFileToken(field) .. "_" .. tostring(PlaceId) .. ".json"
+                local shard=read(shardName)
+                if not shard then shard=read(shardName .. ".bak") end
+                if shard then
+                    shardFound=true
+                    for _, route in ipairs(shard.routes or {}) do table.insert(shardRoutes,route) end
+                end
+            end
+            end
+            if shardFound and not data then
+                data={version=2,placeId=PlaceId,routes=shardRoutes}
+                SuccessfulRoutes.loadStatus="Recovered field shards; aggregate migration pending"
+                SuccessfulRoutes.dirty=true
+            elseif not data then
+                SuccessfulRoutes.loadStatus = (why == "Missing" and backupWhy == "Missing")
+                    and "No saved routes yet" or "Load failed; source preserved"
+                return {}
+            end
+        end
     else SuccessfulRoutes.loadStatus = "Loaded" end
     local routes = {}
     for _, route in ipairs(data.routes) do
@@ -2651,7 +3151,7 @@ function SuccessfulRoutes.load()
                     distance=tonumber(route.distance) or 0,jumpIndices=jumpIndices,
                     successes=math.max(1,tonumber(route.successes) or 1),
                     time=tonumber(route.time) or 0,routeType=tostring(route.routeType or "unknown"),
-                    obstacles=obstacles})
+                    obstacles=obstacles,field=type(route.field)=="string" and route.field or "Unknown_Field"})
             end
         end
     end
@@ -2681,11 +3181,63 @@ function SuccessfulRoutes.encode()
             table.insert(out,{targetKey=route.targetKey,tx=route.target.X,
                 ty=route.target.Y,tz=route.target.Z,points=points,distance=route.distance,
                 successes=route.successes,time=route.time,routeType=route.routeType,
-                completed=true,obstacles=obstacles})
+                completed=true,obstacles=obstacles,field=type(route.field)=="string" and route.field or "Unknown_Field"})
         end
     end
-    return HttpService:JSONEncode({version=1,placeId=PlaceId,savedAt=os.time(),routes=out})
+    return HttpService:JSONEncode({version=2,placeId=PlaceId,savedAt=os.time(),routes=out})
 end
+function SuccessfulRoutes.flushFieldShards()
+    if type(writefileFunction) ~= "function" then return false end
+    local groups = {}
+    for _, route in ipairs(SuccessfulRoutes.routes) do
+        local field = type(route.field)=="string" and route.field or "Unknown_Field"
+        groups[field] = groups[field] or {}
+        table.insert(groups[field],route)
+    end
+    for field, routes in pairs(groups) do
+        local out = {}
+        for _, route in ipairs(routes) do
+            local points = {}
+            local jumpSet = {}
+            for _, index in ipairs(route.jumpIndices or {}) do jumpSet[index]=true end
+            for index, pos in ipairs(route.points or {}) do
+                if typeof(pos)=="Vector3" then
+                    table.insert(points,{x=pos.X,y=pos.Y,z=pos.Z,jump=jumpSet[index]==true})
+                end
+            end
+            if #points >= 2 then
+                local obstacles={}
+                for _, obstacle in ipairs(route.obstacles or {}) do
+                    if type(obstacle)=="table" and typeof(obstacle.pos)=="Vector3" then
+                        table.insert(obstacles,{x=obstacle.pos.X,y=obstacle.pos.Y,z=obstacle.pos.Z,
+                            kind=tostring(obstacle.kind or "observed")})
+                    end
+                end
+                table.insert(out,{targetKey=route.targetKey,tx=route.target.X,ty=route.target.Y,tz=route.target.Z,
+                    points=points,distance=route.distance,successes=route.successes,time=route.time,
+                    routeType=route.routeType,completed=true,obstacles=obstacles,field=field})
+            end
+        end
+        local encoded=HttpService:JSONEncode({version=2,placeId=PlaceId,field=field,savedAt=os.time(),routes=out})
+        local file=SUCCESS_MEMORY_DIR .. "/" .. fieldFileToken(field) .. "_" .. tostring(PlaceId) .. ".json"
+        local backup=file .. ".bak"
+        local ok=pcall(function()
+            local exists=false
+            if type(isfileFunction)=="function" then exists=isfileFunction(file)==true end
+            if exists and type(readfileFunction)=="function" then
+                local old=readfileFunction(file)
+                local valid=false
+                pcall(function() local d=HttpService:JSONDecode(old); valid=type(d)=="table" and d.placeId==PlaceId and type(d.routes)=="table" end)
+                if valid then writefileFunction(backup,old) end
+            end
+            writefileFunction(file,encoded)
+            if type(readfileFunction)=="function" and readfileFunction(file)~=encoded then error("field shard read-back mismatch") end
+        end)
+        if not ok then warn("[Successful Routes] Field shard save failed:",field) end
+    end
+    return true
+end
+
 function SuccessfulRoutes.flush()
     if not SuccessfulRoutes.dirty then return false end
     if type(writefileFunction) ~= "function" then SuccessfulRoutes.saveStatus="writefile unavailable"; return false end
@@ -2711,7 +3263,7 @@ function SuccessfulRoutes.flush()
         if type(oldData)=="string" then
             local validOld=false
             pcall(function() local decoded=HttpService:JSONDecode(oldData)
-                validOld=type(decoded)=="table" and decoded.version==1 and decoded.placeId==PlaceId and type(decoded.routes)=="table" end)
+                validOld=type(decoded)=="table" and (decoded.version==1 or decoded.version==2) and decoded.placeId==PlaceId and type(decoded.routes)=="table" end)
             if validOld then
                 local backupOK=pcall(function() writefileFunction(SuccessfulRoutes.backupFileName,oldData) end)
                 if backupOK then local verifyOK,verify=pcall(function() return readfileFunction(SuccessfulRoutes.backupFileName) end); backupOK=verifyOK and verify==oldData end
@@ -2725,7 +3277,13 @@ function SuccessfulRoutes.flush()
         ok=verifyOK and verify==encoded
         if not ok then err="primary read-back verification failed" end
     end
-    if ok then SuccessfulRoutes.dirty=false; SuccessfulRoutes.saveStatus = type(readfileFunction) == "function" and "Saved and verified" or "Saved; read-back unavailable"; return true end
+    if ok then
+        SuccessfulRoutes.dirty=false
+        local shardsOK=SuccessfulRoutes.flushFieldShards()
+        SuccessfulRoutes.saveStatus=(type(readfileFunction) == "function" and "Saved and verified" or "Saved; read-back unavailable")
+            .. (shardsOK and "; field shards updated" or "; field shard warning")
+        return true
+    end
     SuccessfulRoutes.saveStatus="Primary save failed"; warn("[Successful Routes] Save failed:",err)
     if not SuccessfulRoutes.saveScheduled then
         SuccessfulRoutes.saveScheduled=true
@@ -2783,15 +3341,17 @@ function SuccessfulRoutes.record(target, startPos, waypointList, routeType)
         best.points=points; best.jumpIndices=jumpIndices; best.target=targetPos; best.distance=distance
         best.successes=math.min(1000000,(best.successes or 1)+1)
         best.time=os.time(); best.routeType=tostring(routeType or "unknown"); best.obstacles=obstacles
+        best.field=getMemoryField(targetPos)
     else
         table.insert(SuccessfulRoutes.routes,{targetKey=key,target=targetPos,points=points,jumpIndices=jumpIndices,
             distance=distance,successes=1,time=os.time(),routeType=tostring(routeType or "unknown"),
-            obstacles=obstacles,completed=true})
+            obstacles=obstacles,field=getMemoryField(targetPos),completed=true})
     end
     SuccessfulRoutes.scheduleSave()
     return true
 end
 SuccessfulRoutes.routes = SuccessfulRoutes.load()
+if SuccessfulRoutes.dirty then SuccessfulRoutes.scheduleSave() end
 
 -- Build a reusable suffix of a previously successful route. It is accepted only
 -- when the target is still nearby, the player is close to the saved corridor,
@@ -2803,7 +3363,8 @@ function SuccessfulRoutes.findCandidate(root, target, params)
     for _, saved in ipairs(SuccessfulRoutes.routes) do
         -- The saved target identity may differ: a verified suffix is reusable
         -- when the new sprout is close to that route's endpoint.
-        if (saved.target-targetPos).Magnitude <= 18 then
+        if (saved.field or "Unknown_Field") == getMemoryField(targetPos)
+            and (saved.target-targetPos).Magnitude <= 18 then
             local nearestIndex, nearestDistance = nil, math.huge
             for i, point in ipairs(saved.points) do
                 local d = (point-root.Position).Magnitude
@@ -2879,20 +3440,48 @@ function StuckMemory.recordEvent(kind, pos, target, detail)
         existing.grounded,existing.humanoidState=grounded,humanoidState
         existing.dx,existing.dy,existing.dz=direction.X,direction.Y,direction.Z
         existing.attempt=Navigation.State.attempt or 0
+        existing.field=(target and target.Parent and getMemoryField(targetPos)) or getMemoryField(pos)
     else
         existing = {kind=tostring(kind),pos=pos,tx=targetPos.X,ty=targetPos.Y,tz=targetPos.Z,
             time=now,count=1,targetKey=key,detail=tostring(detail or ""),grounded=grounded,
             humanoidState=humanoidState,dx=direction.X,dy=direction.Y,dz=direction.Z,
-            attempt=Navigation.State.attempt or 0}
+            attempt=Navigation.State.attempt or 0,
+            field=(target and target.Parent and getMemoryField(targetPos)) or getMemoryField(pos)}
         table.insert(StuckMemory.events, existing)
     end
+    -- Immediate session learning: the path planner sees this failure before disk I/O.
+    local live = Navigation.Recovery.LiveFailures
+    local field = (target and target.Parent and getMemoryField(targetPos)) or getMemoryField(pos)
+    local cell = string.format("%d:%d:%d:%s:%d:%d:%s", math.floor(pos.X/4), math.floor(pos.Y/3),
+        math.floor(pos.Z/4), tostring(kind), math.floor(direction.X*2), math.floor(direction.Z*2), field)
+    live[cell] = {pos=pos, kind=tostring(kind), time=os.clock(), count=existing.count or 1,
+        targetKey=key, field=field, detail=tostring(detail or "")}
+    local liveCount = 0
+    for k, item in pairs(live) do
+        if os.clock() - (item.time or 0) > Navigation.Recovery.liveFailureTTL then live[k] = nil
+        else liveCount += 1 end
+    end
+    while liveCount > Navigation.Recovery.liveFailureLimit do
+        local oldestKey, oldestTime
+        for k, item in pairs(live) do
+            if not oldestTime or item.time < oldestTime then oldestKey, oldestTime = k, item.time end
+        end
+        if not oldestKey then break end
+        live[oldestKey] = nil; liveCount -= 1
+    end
+    Navigation.Stats.navigationFailures += 1
+    Navigation.Stats.scheduleSave()
+    Navigation.Stats.increment("byField", (existing.field or "Unknown_Field"), "navigationFailures")
+    Navigation.Stats.increment("bySprout", Navigation.Stats.sproutKey(target), "navigationFailures")
     StuckMemory.scheduleSave()
     return existing
 end
 function StuckMemory.penaltyAt(pos)
     if typeof(pos)~="Vector3" then return 0 end
     local total,now=0,os.time()
+    local queryField=getMemoryField(pos)
     StuckMemory.eachNearby(pos,function(point)
+        if (point.field or "Unknown_Field") ~= queryField then return end
         local dx,dz=pos.X-point.pos.X,pos.Z-point.pos.Z
         local horizontal=math.sqrt(dx*dx+dz*dz)
         local vertical=math.abs(pos.Y-point.pos.Y)
@@ -2901,7 +3490,19 @@ function StuckMemory.penaltyAt(pos)
             total+=confidence*(1-horizontal/16)*math.max(0.12,1-vertical/12)*28
         end
     end)
-    return math.min(total,70)
+    -- Short-lived live failures add an immediate soft penalty. They are not hard
+    -- exclusions and expire from route influence without deleting persistent history.
+    local liveNow = os.clock()
+    for _, event in pairs(Navigation.Recovery.LiveFailures) do
+        local age = liveNow - (event.time or 0)
+        if age <= Navigation.Recovery.liveFailureTTL and (event.field or "Unknown_Field") == queryField then
+            local d = (event.pos - pos).Magnitude
+            if d < 7 then
+                total += (1 - d/7) * 22 * math.exp(-age/45)
+            end
+        end
+    end
+    return math.min(total,90)
 end
 function StuckMemory.penaltyForWaypoints(waypoints)
     local total=0
@@ -2921,7 +3522,8 @@ function StuckMemory.observeTraversal(pos,routeState)
     routeState.memoryObserved=routeState.memoryObserved or {}
     local changed=false
     StuckMemory.eachNearby(pos,function(point)
-        if not routeState.memoryObserved[point] and (point.pos-pos).Magnitude<=3.5 then
+        if (point.field or "Unknown_Field") == getMemoryField(pos)
+            and not routeState.memoryObserved[point] and (point.pos-pos).Magnitude<=3.5 then
             routeState.memoryObserved[point]=true
             point.successes=(point.successes or 0)+1
             point.lastSuccess=os.time()
@@ -2996,17 +3598,20 @@ local function estimateStuckLocation(root,waypoint,params)
 end
 local function rememberStuck(stuckPoints,pos,target,observationKind)
     local now,targetKey=os.time(),StuckMemory.getTargetKey(target)
+    local currentField=getMemoryField(pos)
     observationKind = type(observationKind) == "string" and observationKind or "stall"
     local mergedPoint=nil
     StuckMemory.eachNearby(pos,function(point)
         local horizontal=Vector3.new(point.pos.X-pos.X,0,point.pos.Z-pos.Z).Magnitude
-        if horizontal<STUCK_MERGE_RADIUS and math.abs(point.pos.Y-pos.Y)<STUCK_MERGE_VERTICAL then
+        if (point.field or "Unknown_Field")==currentField
+            and horizontal<STUCK_MERGE_RADIUS and math.abs(point.pos.Y-pos.Y)<STUCK_MERGE_VERTICAL then
             local failures=(point.failures or point.count or 1)+1
             point.pos=(point.pos*(failures-1)+pos)/failures
             point.count=(point.count or 1)+1; point.failures=failures
             point.confidence=math.min(0.98,(point.confidence or 0.25)
                 + (observationKind == "jump" and 0.08 or 0.18))
             point.time=now; point.targetKey=targetKey
+            point.field = currentField
             point.observationKind = observationKind
             mergedPoint=point
             return true
@@ -3020,6 +3625,7 @@ local function rememberStuck(stuckPoints,pos,target,observationKind)
     local point={pos=pos,count=1,failures=1,successes=0,
         confidence=(observationKind == "jump" and 0.20 or 0.30),time=now,
         lastSuccess=0,targetKey=targetKey,observationKind=observationKind,
+        field=currentField,
         sideFailures={left={count=0,time=0},right={count=0,time=0}}}
     table.insert(stuckPoints,point)
     StuckMemory.rebuildIndex()
@@ -3041,8 +3647,9 @@ end
 
 -- Returns a high-confidence remembered failure intersecting this route. Lower-
 -- confidence memories affect route scores but do not force a bypass.
-local function routeNearStuck(wps, stuckPoints)
+local function routeNearStuck(wps, stuckPoints, routeField)
     if not wps or #wps < 2 or #stuckPoints == 0 then return nil end
+    routeField = routeField or getMemoryField(wps[#wps].Position)
     local travelled, worst, worstConfidence = 0, nil, 0
     for i = 2, #wps do
         local a,b=wps[i-1].Position,wps[i].Position
@@ -3051,6 +3658,7 @@ local function routeNearStuck(wps, stuckPoints)
         for sample=1,samples do
             local probe=a:Lerp(b,sample/samples)
             StuckMemory.eachNearby(probe,function(point)
+                if (point.field or "Unknown_Field") ~= routeField then return end
                 local confidence=StuckMemory.effectiveConfidence(point)
                 if confidence>=0.78 then
                     local dist,along=segmentDistance3D(point.pos,a,b)
@@ -3137,6 +3745,21 @@ local function buildBypassRoute(root, target, goalPoint, stuck, stuckPoints, par
     return nil
 end
 
+local function markNavigationArrival(target)
+    Navigation.Stats.navigationSuccesses += 1
+    Navigation.Stats.scheduleSave()
+    local field=getMemoryField(target.Position)
+    local key=StuckMemory.getTargetKey(target)
+    Navigation.Stats.increment("byField",field,"navigationSuccesses")
+    Navigation.Stats.increment("bySprout",Navigation.Stats.sproutKey(target),"navigationSuccesses")
+    Navigation.Farming.state = "BREAKING"
+    Navigation.Farming.target = target
+    Navigation.Farming.targetField = getMemoryField(target.Position)
+    Navigation.Farming.targetStatKey = Navigation.Stats.sproutKey(target)
+    Navigation.Farming.reachedAt = os.clock()
+    Navigation.Farming.lastStatus = "At sprout; waiting for its normal game break/despawn"
+end
+
 local function startMovingTo(target)
     if not targetIsValid(target) then return end
     if not updateHiveOwnership() then movementStatus = "Waiting for hive"; return end
@@ -3145,6 +3768,9 @@ local function startMovingTo(target)
     movementGeneration += 1
     local gen = movementGeneration
     currentTarget, movementStatus = target, "Calculating path"
+    Navigation.Farming.state = "NAVIGATING"
+    Navigation.Farming.target = target
+    Navigation.Farming.lastStatus = "Pursuing selected sprout"
     task.spawn(function()
         local ok, err = xpcall(function()
             local failedGoals, stuckStreak, approachFails = {}, 0, 0
@@ -3177,6 +3803,10 @@ local function startMovingTo(target)
                 end
 
                 navigationAttempt += 1
+                Navigation.Stats.navigationAttempts += 1
+                Navigation.Stats.scheduleSave()
+                Navigation.Stats.increment("byField",getMemoryField(target.Position),"navigationAttempts")
+                Navigation.Stats.increment("bySprout",Navigation.Stats.sproutKey(target),"navigationAttempts")
                 Navigation.State.attempt = navigationAttempt
                 local rayParams = makeRayParams(target)
                 movementStatus = "Calculating path"
@@ -3252,7 +3882,7 @@ local function startMovingTo(target)
                 -- influence route selection through soft penalties.
                 local bypassMemory, bypassSide = nil, nil
                 if path and #stuckPoints > 0 and routeType ~= "bypass" then
-                    local bad = routeNearStuck(wps, stuckPoints)
+                    local bad = routeNearStuck(wps, stuckPoints, getMemoryField(target.Position))
                     if bad then
                         local bpath, bwps, bgoal, bside =
                             buildBypassRoute(root, target, goal, bad, stuckPoints, rayParams)
@@ -3284,6 +3914,7 @@ local function startMovingTo(target)
                         local directSucceeded, directTrace = directApproach(target, rayParams, gen)
                         if directSucceeded and isAtSprout(root, target) then
                             SuccessfulRoutes.record(target, directStart, directTrace or {root.Position}, "direct-no-path")
+                            markNavigationArrival(target)
                             movementStatus = "Reached target"
                             break
                         else
@@ -3298,6 +3929,7 @@ local function startMovingTo(target)
                     local steeringSucceeded, steeringTrace = steerToward(hum, root, target.Position, gen, target, 4)
                     if steeringSucceeded and isAtSprout(root, target) then
                         SuccessfulRoutes.record(target, steerStart, steeringTrace or {root.Position}, "steered-no-path")
+                        markNavigationArrival(target)
                         movementStatus = "Reached target"
                         break
                     else
@@ -3356,6 +3988,7 @@ local function startMovingTo(target)
                         elseif atSprout then
                             hum:MoveTo(root.Position)
                             SuccessfulRoutes.record(target, routeStartPos, route, routeType)
+                            markNavigationArrival(target)
                             movementStatus = "Reached target"
                             break
                         elseif routeType == "cardinal" or routeType == "field" or routeType == "chained"
@@ -3375,6 +4008,7 @@ local function startMovingTo(target)
                                     table.insert(completedRoute,tracePoint)
                                 end
                                 SuccessfulRoutes.record(target, routeStartPos, completedRoute, routeType .. "+direct")
+                                markNavigationArrival(target)
                                 movementStatus = "Reached target"
                                 break
                             end
@@ -3400,6 +4034,11 @@ local function startMovingTo(target)
                         end
                     elseif not followed then
                         replanFailures += 1
+                        local failedWaypoint = route[state.index]
+                        if failedWaypoint and typeof(failedWaypoint.Position)=="Vector3" then
+                            StuckMemory.recordEvent("FailedWaypoint:" .. tostring(reason), failedWaypoint.Position, target,
+                                "routeType=" .. tostring(routeType) .. "; waypoint=" .. tostring(state.index))
+                        end
                         StuckMemory.recordEvent("NavigationFailure:" .. tostring(reason), root.Position, target,
                             "routeType=" .. tostring(routeType) .. "; waypoint=" .. tostring(state.index))
                         movementStatus = "Replanning: " .. tostring(reason)
@@ -3411,16 +4050,17 @@ local function startMovingTo(target)
                             replanFailures = 0
                         end
                         if reason == "Path blocked" then
-                            StuckMemory.recordEvent("PathBlocked", root.Position, target,
-                                "waypoint=" .. tostring(state.index))
                             local blockedWp = route[state.index]
+                            StuckMemory.recordEvent("PathBlocked", blockedWp and blockedWp.Position or root.Position, target,
+                                "waypoint=" .. tostring(state.index))
                             local blockedAt = estimateStuckLocation(root, blockedWp, rayParams)
                             if (blockedAt - root.Position).Magnitude >= 1 then
                                 rememberStuck(stuckPoints, blockedAt, target, "PathBlocked")
                             end
                         end
                         if reason == "Jump failed" then
-                            StuckMemory.recordEvent("JumpFailed", root.Position, target,
+                            local failedJumpWaypoint = route[state.index]
+                            StuckMemory.recordEvent("JumpFailed", failedJumpWaypoint and failedJumpWaypoint.Position or root.Position, target,
                                 "jump waypoint=" .. tostring(state.index))
                             stuckStreak += 1
                             rememberFailed(goal)
@@ -3516,7 +4156,10 @@ end
 task.spawn(function()
     while isCurrentRun() do
         if movementEnabled and updateHiveOwnership() then
-            local td = chooseTarget()
+            local collecting = Navigation.Farming.state == "COLLECTING"
+                and os.clock() - (Navigation.Farming.lootStartedAt or os.clock()) < POST_SPROUT_LOOT_TIME
+            local td = nil
+            if not collecting then td = chooseTarget() end
             if td then
                 if currentTarget ~= td.instance then
                     local waitingForRespawn = pursuitTarget == td.instance
@@ -3581,6 +4224,9 @@ local function hopToRandomServer(force, resetAfterLoot)
         noSproutSince = os.clock(); lootGraceActive = false; return
     end
     hopping = true
+    Navigation.Farming.state = "SERVER_HOPPING"
+    Navigation.Stats.serverHops += 1
+    Navigation.Stats.scheduleSave()
     notify("Searching for a random server...")
     task.spawn(function()
         local ok, servers = pcall(getServers)
@@ -3798,7 +4444,7 @@ table.insert(collapsedChildren, buildLabel)
 
 local scriptDiagLabel = Instance.new("TextLabel")
 scriptDiagLabel.Name = "ScriptDiag"
-scriptDiagLabel.Size = UDim2.new(1, 0, 0, 26)
+scriptDiagLabel.Size = UDim2.new(1, 0, 0, 40)
 scriptDiagLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
 scriptDiagLabel.BackgroundTransparency = 0.1
 scriptDiagLabel.TextColor3 = Color3.fromRGB(200, 200, 230)
@@ -4195,19 +4841,46 @@ end)
 -- INITIALIZE (with camera reset)
 --==================================================
 resetCamera()
-loadFieldZones()
 ui.showTab("FIELDS")
 ui.updateStopButton()
 print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded; streaming=" .. tostring(workspace.StreamingEnabled) .. "; " .. getCameraDiagnostic())
 notify("Sprout Finder " .. SCRIPT_VERSION .. " loaded. Checking hive ownership...")
 
 --==================================================
+-- FARMING LIFECYCLE RECONCILIATION
+--==================================================
+local function updateFarmingLifecycle()
+    local farm = Navigation.Farming
+    Navigation.Farming.reconcileTarget()
+    if farm.state == "COLLECTING" and os.clock() - (farm.lootStartedAt or os.clock()) >= POST_SPROUT_LOOT_TIME then
+        farm.state = "VERIFYING"
+        farm.lastStatus = "Loot window elapsed; collection is not independently observable"
+        -- A cycle is counted as processed, not as a verified loot pickup.
+        Navigation.Stats.completedCycles += 1
+        Navigation.Stats.scheduleSave()
+        Navigation.Stats.increment("byField",farm.targetField or "Unknown_Field","completedCycles")
+        Navigation.Stats.increment("bySprout",farm.targetStatKey or "Unknown_Sprout","completedCycles")
+        farm.target = nil
+    elseif farm.state == "VERIFYING" then
+        farm.state = "SEARCHING"
+    end
+end
+
+--==================================================
 -- HOP LOOP
 --==================================================
+task.spawn(function()
+    while isCurrentRun() do
+        if Navigation.Stats.dirty then Navigation.Stats.flush() end
+        task.wait(15)
+    end
+end)
+
 task.spawn(function()
     noSproutSince = os.clock()
     while isCurrentRun() do
         local ok, found = pcall(scan)
+        updateFarmingLifecycle()
         if ok then
             if not updateHiveOwnership() then
                 ui.timerLabel.Text = hiveStatus
@@ -4216,9 +4889,20 @@ task.spawn(function()
                 previouslyFound = found; noSproutSince = os.clock(); lootGraceActive = false
                 ui.timerLabel.Text = "AUTO HOP: STOPPED"
             else
-                if found then noSproutSince = os.clock(); lootGraceActive = false
+                if found then
+                    noSproutSince = os.clock(); lootGraceActive = false
+                    if Navigation.Farming.state ~= "NAVIGATING" and Navigation.Farming.state ~= "BREAKING"
+                        and Navigation.Farming.state ~= "COLLECTING" then
+                        Navigation.Farming.state = "SEARCHING"
+                    end
                 elseif previouslyFound then
                     noSproutSince = os.clock(); lootGraceActive = true
+                    if Navigation.Farming.state ~= "COLLECTING" then
+                        Navigation.Farming.state = "COLLECTING"
+                        Navigation.Farming.collectionVerified = false
+                        Navigation.Farming.lootStartedAt = os.clock()
+                        Navigation.Farming.lastStatus = "No eligible sprouts remain; loot grace window started"
+                    end
                     notify("Matching Sprout disappeared! 30 seconds to loot.")
                 end
                 previouslyFound = found
@@ -4231,6 +4915,11 @@ task.spawn(function()
                     ui.timerLabel.Text = (lootGraceActive and "LOOT TIME: " or "NEXT HOP: ") .. rem .. "s"
                     if rem <= 0 then
                         local sr = lootGraceActive
+                        if sr then
+                            Navigation.Farming.state = "VERIFYING"
+                            Navigation.Farming.lastStatus = "Loot window elapsed; collection cannot be independently verified by this script"
+                            Navigation.Farming.collectionVerified = false
+                        end
                         lootGraceActive = false
                         hopToRandomServer(false, sr)
                     end
@@ -4241,10 +4930,13 @@ task.spawn(function()
             warn("[Sprout Finder] Scan error:", found)
         end
         ui.movementLabel.Text = "MOVE: " .. movementStatus
-        ui.scriptDiagLabel.Text = string.format("run %d/%d active=%s\ntarget=%s gen=%d",
+        local mp = Navigation.Movement.refresh()
+        ui.scriptDiagLabel.Text = string.format(
+            "run %d/%d active=%s target=%s gen=%d\nFarm=%s | speed=%.1f jump=%.1f | nav=%d/%d",
             RUN_ID, runEnv.__SproutFinderRun, tostring(isCurrentRun()),
-            currentTarget and getSproutType(currentTarget) or "none",
-            movementGeneration)
+            currentTarget and getSproutType(currentTarget) or "none", movementGeneration,
+            tostring(Navigation.Farming.state), mp.speed, mp.jumpPower,
+            Navigation.Stats.navigationSuccesses, Navigation.Stats.navigationAttempts)
         task.wait(REFRESH_RATE)
     end
     movementGeneration += 1
