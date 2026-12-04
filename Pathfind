@@ -277,6 +277,9 @@ function Fix42A.new(userConfig, world)
             acceptedTransitions = 0,
             rejectedTransitions = 0,
             adapterErrors = 0,
+            transitionCandidatesByKind = {},
+            acceptedTransitionsByKind = {},
+            rejectedTransitionsByReason = {},
         },
         graph = {
             nodes = {},
@@ -453,6 +456,8 @@ function Fix42A:_tryTransition(fromNode, toNode)
 
     if not kind or not VALID_TRANSITIONS[kind] then return end
     self.stats.candidateTransitions = self.stats.candidateTransitions + 1
+    self.stats.transitionCandidatesByKind[kind] =
+        (self.stats.transitionCandidatesByKind[kind] or 0) + 1
 
     local ok, canPass, metadata = callAdapter(
         self.world, "canTraverse", fromNode, toNode, kind, config
@@ -463,12 +468,17 @@ function Fix42A:_tryTransition(fromNode, toNode)
     end
     if canPass ~= true then
         self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        local reason = type(metadata) == "table" and metadata.reason or "REJECTED_WITHOUT_REASON"
+        self.stats.rejectedTransitionsByReason[reason] =
+            (self.stats.rejectedTransitionsByReason[reason] or 0) + 1
         return
     end
 
     local cost = edgeCost(fromNode, toNode, kind, config)
     if not isFiniteNumber(cost) or cost < 0 then
         self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        self.stats.rejectedTransitionsByReason.INVALID_EDGE_COST =
+            (self.stats.rejectedTransitionsByReason.INVALID_EDGE_COST or 0) + 1
         return
     end
 
@@ -482,6 +492,8 @@ function Fix42A:_tryTransition(fromNode, toNode)
     local outgoing = self.graph.edges[fromNode.id]
     outgoing[#outgoing + 1] = edge
     self.stats.acceptedTransitions = self.stats.acceptedTransitions + 1
+    self.stats.acceptedTransitionsByKind[kind] =
+        (self.stats.acceptedTransitionsByKind[kind] or 0) + 1
 end
 
 function Fix42A:_connectOneNode()
@@ -2108,6 +2120,23 @@ local function createVisualConsole(player)
         corner.CornerRadius = UDim.new(0, 8)
         corner.Parent = panel
 
+        local reopenButton = Instance.new("TextButton")
+        reopenButton.Name = "ReopenConsoleButton"
+        reopenButton.AnchorPoint = Vector2.new(0, 1)
+        reopenButton.Position = UDim2.new(0, 10, 1, -10)
+        reopenButton.Size = UDim2.new(0, 112, 0, 32)
+        reopenButton.BackgroundColor3 = Color3.fromRGB(35, 75, 115)
+        reopenButton.BorderSizePixel = 0
+        reopenButton.Font = Enum.Font.GothamBold
+        reopenButton.Text = "OPEN CONSOLE"
+        reopenButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+        reopenButton.TextSize = 11
+        reopenButton.Visible = false
+        reopenButton.Parent = consoleGui
+        local reopenCorner = Instance.new("UICorner")
+        reopenCorner.CornerRadius = UDim.new(0, 7)
+        reopenCorner.Parent = reopenButton
+
         local title = Instance.new("TextLabel")
         title.BackgroundTransparency = 1
         title.Position = UDim2.new(0, 8, 0, 4)
@@ -2117,7 +2146,29 @@ local function createVisualConsole(player)
         title.TextColor3 = Color3.fromRGB(235, 240, 248)
         title.TextSize = 12
         title.TextXAlignment = Enum.TextXAlignment.Left
+        title.Size = UDim2.new(1, -54, 0, 22)
         title.Parent = panel
+
+        local closeButton = Instance.new("TextButton")
+        closeButton.Name = "CloseConsoleButton"
+        closeButton.AnchorPoint = Vector2.new(1, 0)
+        closeButton.Position = UDim2.new(1, -7, 0, 4)
+        closeButton.Size = UDim2.new(0, 38, 0, 22)
+        closeButton.BackgroundColor3 = Color3.fromRGB(130, 55, 55)
+        closeButton.BorderSizePixel = 0
+        closeButton.Font = Enum.Font.GothamBold
+        closeButton.Text = "X"
+        closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+        closeButton.TextSize = 12
+        closeButton.Parent = panel
+        closeButton.Activated:Connect(function()
+            panel.Visible = false
+            reopenButton.Visible = true
+        end)
+        reopenButton.Activated:Connect(function()
+            panel.Visible = true
+            reopenButton.Visible = false
+        end)
 
         outputScroll = Instance.new("ScrollingFrame")
         outputScroll.Name = "Output"
@@ -2243,12 +2294,12 @@ local function createVisualConsole(player)
         appendLog("[WARN] " .. message)
         nativeWarn(message)
     end
-    appendLog("[Fix42-C] Visual console initialized. Copy/Paste/Clear/Add controls ready.")
+    appendLog("[Fix42-C] Visual console initialized. Open/Close/Copy/Paste/Clear/Add controls ready.")
 end
 
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v7"
+local FIX42C_BUILD_VERSION = "Fix42-C v8"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
@@ -2315,6 +2366,18 @@ else
             print("[Fix42-C] candidateTransitions=" .. tostring(report.status.stats.candidateTransitions))
             print("[Fix42-C] rejectedTransitions=" .. tostring(report.status.stats.rejectedTransitions))
             print("[Fix42-C] adapterErrors=" .. tostring(report.status.stats.adapterErrors))
+            local rejectionReasons = report.status.stats.rejectedTransitionsByReason or {}
+            for reason, count in pairs(rejectionReasons) do
+                print("[Fix42-C] transitionReject " .. tostring(reason) .. "=" .. tostring(count))
+            end
+            local candidateKinds = report.status.stats.transitionCandidatesByKind or {}
+            for kind, count in pairs(candidateKinds) do
+                print("[Fix42-C] transitionCandidates " .. tostring(kind) .. "=" .. tostring(count))
+            end
+            local acceptedKinds = report.status.stats.acceptedTransitionsByKind or {}
+            for kind, count in pairs(acceptedKinds) do
+                print("[Fix42-C] transitionAccepted " .. tostring(kind) .. "=" .. tostring(count))
+            end
             print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
         end
     })
