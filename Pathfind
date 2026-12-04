@@ -724,10 +724,22 @@ function Adapter.new(options)
     end
 
     function self:_refreshCharacter(newCharacter)
-        if newCharacter ~= nil then self.character = newCharacter end
+        if newCharacter ~= nil then
+            self.character = newCharacter
+            return
+        end
+        -- Character instances can change after respawn while a graph scan is running.
+        -- Always use the current LocalPlayer character for self-exclusion.
+        pcall(function()
+            local localPlayer = game:GetService("Players").LocalPlayer
+            if localPlayer and localPlayer.Character then
+                self.character = localPlayer.Character
+            end
+        end)
     end
 
     function self:_exclusions(extra)
+        self:_refreshCharacter()
         local result = {}
         local i, instance
         for i = 1, #self.flowerTopParts do
@@ -765,7 +777,14 @@ function Adapter.new(options)
                 self:_addFlowerTop(result.Instance)
                 exclusions[#exclusions + 1] = result.Instance
             else
-                return result
+                -- Be defensive if the character changed between building the
+                -- exclusion list and receiving this raycast result.
+                local hitCharacter = findHumanoidModel(result.Instance)
+                if hitCharacter and hitCharacter == self.character then
+                    exclusions[#exclusions + 1] = hitCharacter
+                else
+                    return result
+                end
             end
         end
         return nil
@@ -923,8 +942,18 @@ function Adapter.new(options)
                 part = parts[partIndex]
                 if isFlowerTop(part) then
                     self:_addFlowerTop(part)
-                elseif part.CanCollide then
-                    return false, { reason = "COLLISION", part = part }
+                else
+                    local hitCharacter = findHumanoidModel(part)
+                    -- The local avatar is not world geometry. Ignore its body
+                    -- parts in overlap checks, even if CanCollide is enabled.
+                    if part.CanCollide and hitCharacter ~= self.character then
+                        return false, {
+                            reason = "COLLISION",
+                            part = part,
+                            model = hitCharacter,
+                            fullName = part:GetFullName(),
+                        }
+                    end
                 end
             end
         end
@@ -2219,7 +2248,7 @@ end
 
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v6"
+local FIX42C_BUILD_VERSION = "Fix42-C v7"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
