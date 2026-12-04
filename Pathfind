@@ -1203,7 +1203,7 @@ Source uses standard Lua syntax; Roblox APIs are supplied by the Roblox client r
 ]]
 
 local AStar = {}
-AStar.VERSION = "42-B.1"
+AStar.VERSION = "42-B.2"
 
 local function finiteNumber(value)
     return type(value) == "number" and value == value
@@ -1463,18 +1463,18 @@ local function nearestNode(graph, position)
     return bestId, bestDistance
 end
 
-local function farthestReachableNode(graph, startId)
+local function reachableComponent(graph, startId)
     local queue = { startId }
     local head = 1
     local visited = { [startId] = true }
     local selected = startId
-    local selectedDistance = -1
-    local startPosition = graph.nodes[startId]
+    local selectedDistance = 0
+    local origin = graph.nodes[startId]
     while head <= #queue do
         local id = queue[head]
         head = head + 1
         local node = graph.nodes[id]
-        local distance = positionDistance(startPosition, node)
+        local distance = positionDistance(origin, node)
         if distance > selectedDistance then
             selectedDistance = distance
             selected = id
@@ -1483,13 +1483,38 @@ local function farthestReachableNode(graph, startId)
         local i
         for i = 1, #outgoing do
             local nextId = outgoing[i].to
-            if not visited[nextId] then
+            if graph.nodes[nextId] and not visited[nextId] then
                 visited[nextId] = true
                 queue[#queue + 1] = nextId
             end
         end
     end
     return selected, #queue, selectedDistance
+end
+
+-- Evaluate every possible directed start component. An isolated nearest node
+-- must not collapse the test into a trivial start==goal success.
+local function selectReachableEndpoints(graph, playerPosition, maxStartDistance)
+    local best = nil
+    local id
+    for id in pairs(graph.nodes) do
+        local goalId, count, span = reachableComponent(graph, id)
+        local distance = positionDistance(graph.nodes[id], playerPosition)
+        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16) then
+            local candidate = {
+                startId = id, goalId = goalId, count = count,
+                span = span, distance = distance
+            }
+            if not best
+                or candidate.count > best.count
+                or (candidate.count == best.count and candidate.span > best.span + 0.001)
+                or (candidate.count == best.count and math.abs(candidate.span - best.span) <= 0.001
+                    and candidate.distance < best.distance) then
+                best = candidate
+            end
+        end
+    end
+    return best
 end
 
 local function drawRoute(graph, route, folderName)
@@ -1569,21 +1594,29 @@ else
     else
         local graph = result.graph
         local startPosition = { x = center.X, y = center.Y, z = center.Z }
-        local startId, startDistance = nearestNode(graph, startPosition)
-        if not startId then
-            warn("[Fix42-B] A* FAILED: no graph start node")
+        local nearestId, nearestDistance = nearestNode(graph, startPosition)
+        local endpoints = selectReachableEndpoints(graph, startPosition, 16)
+        if not endpoints then
+            warn("[Fix42-B] NO ROUTABLE COMPONENT: no multi-node directed component within 16 studs of the character")
+            print("[Fix42-B] nearestNode=" .. tostring(nearestId)
+                .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
+            print("[Fix42-B] A* NOT RUN; character was not moved")
         else
-            local goalId, reachableCount, span = farthestReachableNode(graph, startId)
+            local startId = endpoints.startId
+            local goalId = endpoints.goalId
             local route = AStar.solve(graph, startId, goalId, {
                 maxExpansions = 12000,
                 maxRouteNodes = 2048
             })
             print("[Fix42-B] ASTAR STATUS=" .. tostring(route.status))
             print("[Fix42-B] reason=" .. tostring(route.reason))
-            print("[Fix42-B] start=" .. tostring(startId) .. " goal=" .. tostring(goalId))
-            print("[Fix42-B] startDistance=" .. tostring(math.floor(startDistance * 100) / 100))
-            print("[Fix42-B] reachableNodes=" .. tostring(reachableCount))
-            print("[Fix42-B] reachableSpan=" .. tostring(math.floor(span * 100) / 100))
+            print("[Fix42-B] nearestNode=" .. tostring(nearestId)
+                .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
+            print("[Fix42-B] selectedStart=" .. tostring(startId)
+                .. " goal=" .. tostring(goalId))
+            print("[Fix42-B] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
+            print("[Fix42-B] reachableNodes=" .. tostring(endpoints.count))
+            print("[Fix42-B] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
             print("[Fix42-B] expanded=" .. tostring(route.expanded)
                 .. " discovered=" .. tostring(route.discovered))
             if route.status == "Success" then
@@ -1603,6 +1636,7 @@ else
                     .. " FALL=" .. tostring(kinds.FALL))
                 local routeValid = #route.positions == #route.nodeIds
                     and #route.edges == #route.nodeIds - 1
+                    and #route.nodeIds >= 2
                     and route.nodeIds[1] == startId
                     and route.nodeIds[#route.nodeIds] == goalId
                 print("[Fix42-B] routeStructureValid=" .. tostring(routeValid))
