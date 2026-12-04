@@ -650,6 +650,20 @@ local function isClimbable(instance)
     return ok and attribute == true
 end
 
+-- Return the nearest ancestor model that represents a character or humanoid NPC.
+-- Such models must never be accepted as supporting ground, even if a body part
+-- has CanCollide enabled by an avatar or executor-specific collision setup.
+local function findHumanoidModel(instance)
+    local current = instance
+    while current and current ~= game do
+        if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+            return current
+        end
+        current = current.Parent
+    end
+    return nil
+end
+
 local function makeRaycastParams(exclusions)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
@@ -761,7 +775,15 @@ function Adapter.new(options)
             if not hit then break end
             local part = hit.Instance
             local verticalGap = rootPosition.Y - hit.Position.Y
-            if isBasePart(part) and part.CanCollide
+            local humanoidModel = findHumanoidModel(part)
+            if humanoidModel then
+                lastReason = "CharacterModelHit:" .. tostring(humanoidModel.Name)
+                if not contains(excluded, humanoidModel) then
+                    excluded[#excluded + 1] = humanoidModel
+                else
+                    excluded[#excluded + 1] = part
+                end
+            elseif isBasePart(part) and part.CanCollide
                 and hit.Normal.Y >= (config.minNormalY or 0.70)
                 and verticalGap >= -1 and verticalGap <= (config.maxGroundGap or 8) then
                 return hit, {
@@ -769,18 +791,20 @@ function Adapter.new(options)
                     normalY = hit.Normal.Y,
                     verticalGap = verticalGap,
                     attempts = attempt,
+                    skippedHits = attempt - 1,
                 }
-            end
-            if not isBasePart(part) or not part.CanCollide then
-                lastReason = "NonCollidableHit:" .. tostring(part and part.Name)
-            elseif hit.Normal.Y < (config.minNormalY or 0.70) then
-                lastReason = "SurfaceTooSteep:normalY=" .. tostring(hit.Normal.Y)
-            elseif verticalGap > (config.maxGroundGap or 8) then
-                lastReason = "GroundTooFar:gap=" .. tostring(verticalGap)
             else
-                lastReason = "InvalidGroundHit"
+                if not isBasePart(part) or not part.CanCollide then
+                    lastReason = "NonCollidableHit:" .. tostring(part and part.Name)
+                elseif hit.Normal.Y < (config.minNormalY or 0.70) then
+                    lastReason = "SurfaceTooSteep:normalY=" .. tostring(hit.Normal.Y)
+                elseif verticalGap > (config.maxGroundGap or 8) then
+                    lastReason = "GroundTooFar:gap=" .. tostring(verticalGap)
+                else
+                    lastReason = "InvalidGroundHit"
+                end
+                excluded[#excluded + 1] = part
             end
-            excluded[#excluded + 1] = part
         end
         return nil, lastReason
     end
@@ -1534,13 +1558,14 @@ end
 
 -- Evaluate every possible directed start component. An isolated nearest node
 -- must not collapse the test into a trivial start==goal success.
-local function selectReachableEndpoints(graph, playerPosition, maxStartDistance)
+local function selectReachableEndpoints(graph, playerPosition, maxStartDistance, canStart)
     local best = nil
     local id
     for id in pairs(graph.nodes) do
         local goalId, count, span = reachableComponent(graph, id)
         local distance = positionDistance(graph.nodes[id], playerPosition)
-        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16) then
+        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16)
+            and (not canStart or canStart(graph.nodes[id])) then
             local candidate = {
                 startId = id, goalId = goalId, count = count,
                 span = span, distance = distance
@@ -1914,6 +1939,7 @@ function MovementController:run()
 end
 
 -- Build graph, calculate a route, then execute it with monitored Humanoid movement.
+-- Run only one copy of this test at a time; overlapping executions produce mixed diagnostics and competing movement commands.
 local player = game:GetService("Players").LocalPlayer
 local character = player and player.Character
 local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -1947,12 +1973,39 @@ else
         result.world:destroy()
     else
         local graph = result.graph
-        local startPosition = { x = center.X, y = center.Y, z = center.Z }
+        local liveCharacter = player.Character
+        local liveRoot = liveCharacter and liveCharacter:FindFirstChild("HumanoidRootPart")
+        local currentPosition = liveRoot and liveRoot.Position or center
+        local startPosition = { x = currentPosition.X, y = currentPosition.Y, z = currentPosition.Z }
         local nearestId, nearestDistance = nearestNode(graph, startPosition)
-        local endpoints = selectReachableEndpoints(graph, startPosition, 16)
+        local startGroundHit, startGroundDiagnostic = result.world:findWalkableGround(currentPosition, {
+            minNormalY = result.graphConfig.minNormalY or 0.70,
+            maxGroundGap = 8,
+        })
+        local playerSurface = nil
+        if startGroundHit then
+            playerSurface = {
+                x = startGroundHit.Position.X, y = startGroundHit.Position.Y, z = startGroundHit.Position.Z,
+                nx = startGroundHit.Normal.X, ny = startGroundHit.Normal.Y, nz = startGroundHit.Normal.Z,
+                clear = true, flowerTop = false, instanceName = startGroundHit.Instance.Name,
+            }
+            print("[Fix42-C] initialGround=Valid part=" .. tostring(startGroundDiagnostic.partName)
+                .. " gap=" .. tostring(startGroundDiagnostic.verticalGap)
+                .. " skippedHits=" .. tostring(startGroundDiagnostic.skippedHits))
+        else
+            warn("[Fix42-C] initialGround=Invalid reason=" .. tostring(startGroundDiagnostic))
+        end
+        local endpoints = nil
+        if playerSurface then
+            endpoints = selectReachableEndpoints(graph, startPosition, 16, function(node)
+                local allowed = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
+                return allowed == true
+            end)
+        end
         if not endpoints then
-            warn("[Fix42-C] NO ROUTABLE COMPONENT within 16 studs")
+            warn("[Fix42-C] NO ROUTABLE COMPONENT directly reachable within 16 studs")
             local connectivity = diagnoseNearbyConnectivity(graph, startPosition, 16)
+            print("[Fix42-C] endpointGroundValid=" .. tostring(playerSurface ~= nil))
             print("[Fix42-C] nearestNode=" .. tostring(nearestId)
                 .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
             print("[Fix42-C] nearbyNodes=" .. tostring(connectivity.nearby)
@@ -2022,7 +2075,7 @@ else
                         print("[Fix42-C] verifiedEdges=" .. tostring(movementResult.routeEdges))
                     else
                         warn("[Fix42-C] MOVEMENT STATUS=Aborted")
-                        warn("[Fix42-C] reason=" .. tostring(movementResult))
+                        warn("[Fix42-C] reason=" .. tostring(movementResult or "UnknownAbortWithoutReason"))
                     end
                 else
                     warn("[Fix42-C] ROUTE REJECTED: invalid route structure")
