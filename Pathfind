@@ -3,7 +3,7 @@ SPROUTFINDER FIX42-C v6 COMPLETE SINGLE-FILE BUILD
 Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
 No external modules or require() calls are needed.
 Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-Fix42-C v6 adds detailed endpoint rejection diagnostics, a touch-friendly visual console with Copy/Paste/Clear/Add controls, and a middle-right version label.
+Fix42-C v10 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
 ]]
 local GraphModule
 do
@@ -280,6 +280,7 @@ function Fix42A.new(userConfig, world)
             transitionCandidatesByKind = {},
             acceptedTransitionsByKind = {},
             rejectedTransitionsByReason = {},
+            rejectedTransitionsByPart = {},
         },
         graph = {
             nodes = {},
@@ -469,6 +470,11 @@ function Fix42A:_tryTransition(fromNode, toNode)
     if canPass ~= true then
         self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
         local reason = type(metadata) == "table" and metadata.reason or "REJECTED_WITHOUT_REASON"
+        local partName = type(metadata) == "table" and metadata.partName or nil
+        if partName then
+            self.stats.rejectedTransitionsByPart[partName] =
+                (self.stats.rejectedTransitionsByPart[partName] or 0) + 1
+        end
         self.stats.rejectedTransitionsByReason[reason] =
             (self.stats.rejectedTransitionsByReason[reason] or 0) + 1
         return
@@ -901,7 +907,7 @@ function Adapter.new(options)
         return found
     end
 
-    function self:_segmentClear(fromPosition, toPosition, kind)
+    function self:_segmentClear(fromPosition, toPosition, kind, supportParts)
         local delta = toPosition - fromPosition
         local horizontal = Vector3.new(delta.X, 0, delta.Z)
         local horizontalLength = horizontal.Magnitude
@@ -947,7 +953,7 @@ function Adapter.new(options)
             local parts = self.workspace:GetPartBoundsInBox(
                 CFrame.new(boxCenter),
                 Vector3.new(width, height, width),
-                makeOverlapParams(self:_exclusions())
+                makeOverlapParams(self:_exclusions(supportParts))
             )
             local partIndex, part
             for partIndex = 1, #parts do
@@ -990,7 +996,12 @@ function Adapter.new(options)
             if math.abs(verticalDelta) > (config.maxWalkStep or 3.5) then
                 return false, { reason = "WALK_STEP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
             end
-            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, transitionKind)
+            local supportParts = {}
+            local fromPart = fromSurface.metadata and fromSurface.metadata.part
+            local toPart = toSurface.metadata and toSurface.metadata.part
+            if fromPart then supportParts[#supportParts + 1] = fromPart end
+            if toPart and toPart ~= fromPart then supportParts[#supportParts + 1] = toPart end
+            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, transitionKind, supportParts)
             if not clear then
                 return false, {
                     reason = clearDiagnostic and clearDiagnostic.reason or "SEGMENT_BLOCKED",
@@ -1003,7 +1014,12 @@ function Adapter.new(options)
         elseif transitionKind == "JUMP" then
             if verticalDelta <= 0 then return false end
             if verticalDelta > (config.maxJumpRise or 12) then return false end
-            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, "JUMP")
+            local supportParts = {}
+            local fromPart = fromSurface.metadata and fromSurface.metadata.part
+            local toPart = toSurface.metadata and toSurface.metadata.part
+            if fromPart then supportParts[#supportParts + 1] = fromPart end
+            if toPart and toPart ~= fromPart then supportParts[#supportParts + 1] = toPart end
+            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, "JUMP", supportParts)
             if not clear then
                 return false, {
                     reason = clearDiagnostic and clearDiagnostic.reason or "JUMP_SEGMENT_BLOCKED",
@@ -1017,7 +1033,12 @@ function Adapter.new(options)
         elseif transitionKind == "FALL" then
             if verticalDelta >= 0 then return false end
             if math.abs(verticalDelta) > (config.maxFallDrop or 28) then return false end
-            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, "FALL")
+            local supportParts = {}
+            local fromPart = fromSurface.metadata and fromSurface.metadata.part
+            local toPart = toSurface.metadata and toSurface.metadata.part
+            if fromPart then supportParts[#supportParts + 1] = fromPart end
+            if toPart and toPart ~= fromPart then supportParts[#supportParts + 1] = toPart end
+            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, "FALL", supportParts)
             if not clear then
                 return false, {
                     reason = clearDiagnostic and clearDiagnostic.reason or "FALL_SEGMENT_BLOCKED",
@@ -2049,6 +2070,8 @@ end
 -- Touch-friendly visual console. Executor clipboard APIs are optional:
 -- setclipboard/getclipboard are used when available; otherwise the PASTE button
 -- focuses the editable input so Android's native paste action can be used.
+local rerunScript = nil
+
 local function createVisualConsole(player)
     local nativePrint, nativeWarn = print, warn
     local logLines = {}
@@ -2237,7 +2260,7 @@ local function createVisualConsole(player)
         statusLabel.TextXAlignment = Enum.TextXAlignment.Left
         statusLabel.Parent = panel
 
-        makeButton("CopyButton", "COPY", 0, 0.24, function()
+        makeButton("CopyButton", "COPY", 0, 0.19, function()
             local fullText = table.concat(logLines, "\n")
             local copied, copyError = safeClipboardWrite(fullText)
             if not copied and inputBox then
@@ -2249,7 +2272,7 @@ local function createVisualConsole(player)
                     or "Clipboard API unavailable: select text in input to copy"
             end
         end)
-        makeButton("PasteButton", "PASTE", 0.25, 0.24, function()
+        makeButton("PasteButton", "PASTE", 0.20, 0.19, function()
             local pasted, value = safeClipboardRead()
             if pasted then
                 inputBox.Text = value
@@ -2259,17 +2282,28 @@ local function createVisualConsole(player)
                 inputBox:CaptureFocus()
             end
         end)
-        makeButton("AddButton", "ADD", 0.50, 0.24, function()
+        makeButton("AddButton", "ADD", 0.40, 0.19, function()
             if inputBox.Text ~= "" then
                 appendLog("[PASTED INPUT] " .. inputBox.Text)
                 inputBox.Text = ""
                 if statusLabel then statusLabel.Text = "Input added to console" end
             end
         end)
-        makeButton("ClearButton", "CLEAR", 0.75, 0.24, function()
+        makeButton("ClearButton", "CLEAR", 0.60, 0.19, function()
             logLines = {}
             if outputLabel then outputLabel.Text = "Console cleared." end
             if statusLabel then statusLabel.Text = "Console cleared" end
+        end)
+
+        makeButton("RunAgainButton", "RUN AGAIN", 0.80, 0.19, function()
+            if rerunScript then
+                local started, reason = rerunScript()
+                if statusLabel then
+                    statusLabel.Text = started and "Starting a fresh test run..." or tostring(reason or "Test already running")
+                end
+            else
+                if statusLabel then statusLabel.Text = "Run control is not ready" end
+            end
         end)
 
         consoleGui.Parent = playerGui
@@ -2294,12 +2328,12 @@ local function createVisualConsole(player)
         appendLog("[WARN] " .. message)
         nativeWarn(message)
     end
-    appendLog("[Fix42-C] Visual console initialized. Open/Close/Copy/Paste/Clear/Add controls ready.")
+    appendLog("[Fix42-C] Visual console initialized. Open/Close/Run Again/Copy/Paste/Clear/Add controls ready.")
 end
 
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v8"
+local FIX42C_BUILD_VERSION = "Fix42-C v10"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
@@ -2336,215 +2370,243 @@ local function createVersionLabel(player)
     end
 end
 
--- Build graph, calculate a route, then execute it with monitored Humanoid movement.
--- Run only one copy of this test at a time; overlapping executions produce mixed diagnostics and competing movement commands.
+-- Create persistent UI once. RUN AGAIN reuses this console and version label.
 local player = game:GetService("Players").LocalPlayer
 if player then createVisualConsole(player) end
-print("[Fix42-C] BUILD VERSION=" .. FIX42C_BUILD_VERSION)
 if player then createVersionLabel(player) end
-local character = player and player.Character
-local root = character and character:FindFirstChild("HumanoidRootPart")
-if not root then
-    warn("[Fix42-C] FAILED: LocalPlayer HumanoidRootPart unavailable")
-else
-    local center = root.Position
-    local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
-        radius = 32,
-        cellSize = 8,
-        workBudget = 6,
-        maxRayLayers = 8,
-        maxVisualNodes = 250,
-        maxVisualEdges = 350,
-        visualize = true,
-        folderName = "SproutFinder_Fix42C_Graph",
-        keepAdapter = true,
-        onComplete = function(report)
-            print("[Fix42-C] GRAPH COMPLETE")
-            print("[Fix42-C] graphValid=" .. tostring(report.valid))
-            print("[Fix42-C] nodes=" .. tostring(report.status.nodeCount))
-            print("[Fix42-C] transitions=" .. tostring(report.status.stats.acceptedTransitions))
-            print("[Fix42-C] candidateTransitions=" .. tostring(report.status.stats.candidateTransitions))
-            print("[Fix42-C] rejectedTransitions=" .. tostring(report.status.stats.rejectedTransitions))
-            print("[Fix42-C] adapterErrors=" .. tostring(report.status.stats.adapterErrors))
-            local rejectionReasons = report.status.stats.rejectedTransitionsByReason or {}
-            for reason, count in pairs(rejectionReasons) do
-                print("[Fix42-C] transitionReject " .. tostring(reason) .. "=" .. tostring(count))
-            end
-            local candidateKinds = report.status.stats.transitionCandidatesByKind or {}
-            for kind, count in pairs(candidateKinds) do
-                print("[Fix42-C] transitionCandidates " .. tostring(kind) .. "=" .. tostring(count))
-            end
-            local acceptedKinds = report.status.stats.acceptedTransitionsByKind or {}
-            for kind, count in pairs(acceptedKinds) do
-                print("[Fix42-C] transitionAccepted " .. tostring(kind) .. "=" .. tostring(count))
-            end
-            print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
-        end
-    })
 
-    if not result then
-        warn("[Fix42-C] GRAPH BUILD FAILED: " .. tostring(runError))
-    elseif not result.valid then
-        warn("[Fix42-C] MOVEMENT NOT STARTED: graph validation failed")
-        result.world:destroy()
-    else
-        local graph = result.graph
-        local liveCharacter = player.Character
-        local liveRoot = liveCharacter and liveCharacter:FindFirstChild("HumanoidRootPart")
-        local currentPosition = liveRoot and liveRoot.Position or center
-        local startPosition = { x = currentPosition.X, y = currentPosition.Y, z = currentPosition.Z }
-        local nearestId, nearestDistance = nearestNode(graph, startPosition)
-        local startGroundHit, startGroundDiagnostic = result.world:findWalkableGround(currentPosition, {
-            minNormalY = result.graphConfig.minNormalY or 0.70,
-            maxGroundGap = 8,
-        })
-        local playerSurface = nil
-        if startGroundHit then
-            playerSurface = {
-                x = startGroundHit.Position.X, y = startGroundHit.Position.Y, z = startGroundHit.Position.Z,
-                nx = startGroundHit.Normal.X, ny = startGroundHit.Normal.Y, nz = startGroundHit.Normal.Z,
-                clear = true, flowerTop = false, instanceName = startGroundHit.Instance.Name,
-            }
-            print("[Fix42-C] initialGround=Valid part=" .. tostring(startGroundDiagnostic.partName)
-                .. " gap=" .. tostring(startGroundDiagnostic.verticalGap)
-                .. " skippedHits=" .. tostring(startGroundDiagnostic.skippedHits))
-        else
-            warn("[Fix42-C] initialGround=Invalid reason=" .. tostring(startGroundDiagnostic))
-        end
-        local endpoints = nil
-        local endpointDiagnostics = nil
-        local endpointError = nil
-        local endpointStarted = os.clock()
-        print("[Fix42-C] ENDPOINT SELECTION START")
-        if playerSurface then
-            local endpointOk, endpointResult, endpointReport = pcall(function()
-                return selectReachableEndpoints(graph, startPosition, 16, function(node)
-                    local allowed, metadata = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
-                    return allowed == true, metadata
-                end)
-            end)
-            if endpointOk then
-                endpoints = endpointResult
-                endpointDiagnostics = endpointReport
-            else
-                endpointError = tostring(endpointResult)
-            end
-        else
-            endpointError = "InitialGroundUnavailable"
-        end
-        print("[Fix42-C] ENDPOINT SELECTION COMPLETE elapsed="
-            .. tostring(math.floor((os.clock() - endpointStarted) * 1000) / 1000)
-            .. " found=" .. tostring(endpoints ~= nil))
-        if endpointError then
-            warn("[Fix42-C] ENDPOINT SELECTION ERROR=" .. endpointError)
-        end
-        if endpointDiagnostics then
-            print("[Fix42-C] endpointCandidates=" .. tostring(endpointDiagnostics.candidateComponents)
-                .. " tested=" .. tostring(endpointDiagnostics.tested)
-                .. " accepted=" .. tostring(endpointDiagnostics.accepted))
-            if endpointDiagnostics.nearestCandidate then
-                print("[Fix42-C] nearestCandidate=" .. tostring(endpointDiagnostics.nearestCandidate)
-                    .. " distance=" .. tostring(math.floor(endpointDiagnostics.nearestCandidateDistance * 100) / 100)
-                    .. " rejectReason=" .. tostring(endpointDiagnostics.nearestCandidateReason))
-                print("[Fix42-C] rejectPart=" .. tostring(endpointDiagnostics.nearestCandidatePartName)
-                    .. " class=" .. tostring(endpointDiagnostics.nearestCandidatePartClass)
-                    .. " verticalDelta=" .. tostring(endpointDiagnostics.nearestCandidateVerticalDelta)
-                    .. " horizontalDistance=" .. tostring(endpointDiagnostics.nearestCandidateHorizontalDistance))
-            end
-            local reason, count
-            for reason, count in pairs(endpointDiagnostics.rejectedByReason) do
-                print("[Fix42-C] endpointReject " .. tostring(reason) .. "=" .. tostring(count))
-            end
-        end
-        if not endpoints then
-            warn("[Fix42-C] NO ROUTABLE COMPONENT directly reachable within 16 studs")
-            local diagnosticOk, connectivity = pcall(function()
-                return diagnoseNearbyConnectivity(graph, startPosition, 16)
-            end)
-            if not diagnosticOk then
-                warn("[Fix42-C] CONNECTIVITY DIAGNOSTIC ERROR=" .. tostring(connectivity))
-                connectivity = { nearby = 0, withOutgoing = 0, routable = 0,
-                    nearestOutgoing = 0, bestReachable = 0, bestSpan = 0 }
-            end
-            print("[Fix42-C] endpointGroundValid=" .. tostring(playerSurface ~= nil))
-            print("[Fix42-C] nearestNode=" .. tostring(nearestId)
-                .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
-            print("[Fix42-C] nearbyNodes=" .. tostring(connectivity.nearby)
-                .. " nearbyWithOutgoing=" .. tostring(connectivity.withOutgoing)
-                .. " nearbyRoutable=" .. tostring(connectivity.routable))
-            print("[Fix42-C] nearestOutgoing=" .. tostring(connectivity.nearestOutgoing)
-                .. " bestReachable=" .. tostring(connectivity.bestReachable)
-                .. " bestSpan=" .. tostring(math.floor(connectivity.bestSpan * 100) / 100))
-            result.world:destroy()
-        else
-            local startId = endpoints.startId
-            local goalId = endpoints.goalId
-            local route = AStar.solve(graph, startId, goalId, {
-                maxExpansions = 12000,
-                maxRouteNodes = 2048
-            })
-            print("[Fix42-C] ASTAR STATUS=" .. tostring(route.status))
-            print("[Fix42-C] reason=" .. tostring(route.reason))
-            print("[Fix42-C] selectedStart=" .. tostring(startId)
-                .. " goal=" .. tostring(goalId))
-            print("[Fix42-C] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
-            print("[Fix42-C] reachableNodes=" .. tostring(endpoints.count))
-            print("[Fix42-C] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
-            print("[Fix42-C] expanded=" .. tostring(route.expanded)
-                .. " discovered=" .. tostring(route.discovered))
-
-            if route.status == "Success" then
-                local kinds = { WALK = 0, SLOPE = 0, JUMP = 0, CLIMB = 0, FALL = 0 }
-                local i
-                for i = 1, #route.edges do
-                    local kind = route.edges[i].kind
-                    kinds[kind] = (kinds[kind] or 0) + 1
-                end
-                local routeValid = #route.positions == #route.nodeIds
-                    and #route.edges == #route.nodeIds - 1
-                    and #route.nodeIds >= 2
-                    and route.nodeIds[1] == startId
-                    and route.nodeIds[#route.nodeIds] == goalId
-                print("[Fix42-C] routeNodes=" .. tostring(#route.nodeIds)
-                    .. " routeEdges=" .. tostring(#route.edges))
-                print("[Fix42-C] routeCost=" .. tostring(route.cost))
-                print("[Fix42-C] transitions WALK=" .. tostring(kinds.WALK)
-                    .. " SLOPE=" .. tostring(kinds.SLOPE)
-                    .. " JUMP=" .. tostring(kinds.JUMP)
-                    .. " CLIMB=" .. tostring(kinds.CLIMB)
-                    .. " FALL=" .. tostring(kinds.FALL))
-                print("[Fix42-C] routeStructureValid=" .. tostring(routeValid))
-
-                if routeValid then
-                    drawRoute(graph, route, "SproutFinder_Fix42C_AStarRoute")
-                    print("[Fix42-C] ROUTE VISUALIZED")
-                    print("[Fix42-C] Character movement begins in 3 seconds")
-                    local controller = MovementController.new(
-                        player, graph, route, result.world, result.graphConfig, {
-                            arrivalHorizontal = 2.8,
-                            arrivalVertical = 4.5,
-                            stuckSeconds = 2.5,
-                            maxEdgeSeconds = 15,
-                            maxTotalSeconds = 100,
-                            countdownSeconds = 3
-                        }
-                    )
-                    local moved, movementResult = controller:run()
-                    if moved then
-                        print("[Fix42-C] MOVEMENT STATUS=Success")
-                        print("[Fix42-C] elapsed=" .. tostring(math.floor(movementResult.elapsed * 100) / 100))
-                        print("[Fix42-C] verifiedEdges=" .. tostring(movementResult.routeEdges))
-                    else
-                        warn("[Fix42-C] MOVEMENT STATUS=Aborted")
-                        warn("[Fix42-C] reason=" .. tostring(movementResult or "UnknownAbortWithoutReason"))
-                    end
-                else
-                    warn("[Fix42-C] ROUTE REJECTED: invalid route structure")
-                end
-            else
-                warn("[Fix42-C] A* did not produce a route; movement not started")
-            end
-            result.world:destroy()
-        end
+-- Build graph, calculate a route, then execute it with monitored Humanoid movement.
+-- RUN AGAIN restarts this complete test without recreating the console or version label.
+local runInProgress = false
+rerunScript = function()
+    if runInProgress then
+        return false, "A test run is already active"
     end
+    runInProgress = true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            -- Run only one copy of this test at a time; overlapping executions produce mixed diagnostics and competing movement commands.
+            print("[Fix42-C] BUILD VERSION=" .. FIX42C_BUILD_VERSION)
+            local character = player and player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if not root then
+                warn("[Fix42-C] FAILED: LocalPlayer HumanoidRootPart unavailable")
+            else
+                local center = root.Position
+                local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
+                    radius = 32,
+                    cellSize = 8,
+                    workBudget = 6,
+                    maxRayLayers = 8,
+                    maxVisualNodes = 250,
+                    maxVisualEdges = 350,
+                    visualize = true,
+                    folderName = "SproutFinder_Fix42C_Graph",
+                    keepAdapter = true,
+                    onComplete = function(report)
+                        print("[Fix42-C] GRAPH COMPLETE")
+                        print("[Fix42-C] graphValid=" .. tostring(report.valid))
+                        print("[Fix42-C] nodes=" .. tostring(report.status.nodeCount))
+                        print("[Fix42-C] transitions=" .. tostring(report.status.stats.acceptedTransitions))
+                        print("[Fix42-C] candidateTransitions=" .. tostring(report.status.stats.candidateTransitions))
+                        print("[Fix42-C] rejectedTransitions=" .. tostring(report.status.stats.rejectedTransitions))
+                        print("[Fix42-C] adapterErrors=" .. tostring(report.status.stats.adapterErrors))
+                        local rejectionReasons = report.status.stats.rejectedTransitionsByReason or {}
+                        for reason, count in pairs(rejectionReasons) do
+                            print("[Fix42-C] transitionReject " .. tostring(reason) .. "=" .. tostring(count))
+                        end
+                        local rejectionParts = report.status.stats.rejectedTransitionsByPart or {}
+                        for partName, count in pairs(rejectionParts) do
+                            print("[Fix42-C] transitionRejectPart " .. tostring(partName) .. "=" .. tostring(count))
+                        end
+                        local candidateKinds = report.status.stats.transitionCandidatesByKind or {}
+                        for kind, count in pairs(candidateKinds) do
+                            print("[Fix42-C] transitionCandidates " .. tostring(kind) .. "=" .. tostring(count))
+                        end
+                        local acceptedKinds = report.status.stats.acceptedTransitionsByKind or {}
+                        for kind, count in pairs(acceptedKinds) do
+                            print("[Fix42-C] transitionAccepted " .. tostring(kind) .. "=" .. tostring(count))
+                        end
+                        print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
+                    end
+                })
+            
+                if not result then
+                    warn("[Fix42-C] GRAPH BUILD FAILED: " .. tostring(runError))
+                elseif not result.valid then
+                    warn("[Fix42-C] MOVEMENT NOT STARTED: graph validation failed")
+                    result.world:destroy()
+                else
+                    local graph = result.graph
+                    local liveCharacter = player.Character
+                    local liveRoot = liveCharacter and liveCharacter:FindFirstChild("HumanoidRootPart")
+                    local currentPosition = liveRoot and liveRoot.Position or center
+                    local startPosition = { x = currentPosition.X, y = currentPosition.Y, z = currentPosition.Z }
+                    local nearestId, nearestDistance = nearestNode(graph, startPosition)
+                    local startGroundHit, startGroundDiagnostic = result.world:findWalkableGround(currentPosition, {
+                        minNormalY = result.graphConfig.minNormalY or 0.70,
+                        maxGroundGap = 8,
+                    })
+                    local playerSurface = nil
+                    if startGroundHit then
+                        playerSurface = {
+                            x = startGroundHit.Position.X, y = startGroundHit.Position.Y, z = startGroundHit.Position.Z,
+                            nx = startGroundHit.Normal.X, ny = startGroundHit.Normal.Y, nz = startGroundHit.Normal.Z,
+                            clear = true, flowerTop = false, instanceName = startGroundHit.Instance.Name,
+                        }
+                        print("[Fix42-C] initialGround=Valid part=" .. tostring(startGroundDiagnostic.partName)
+                            .. " gap=" .. tostring(startGroundDiagnostic.verticalGap)
+                            .. " skippedHits=" .. tostring(startGroundDiagnostic.skippedHits))
+                    else
+                        warn("[Fix42-C] initialGround=Invalid reason=" .. tostring(startGroundDiagnostic))
+                    end
+                    local endpoints = nil
+                    local endpointDiagnostics = nil
+                    local endpointError = nil
+                    local endpointStarted = os.clock()
+                    print("[Fix42-C] ENDPOINT SELECTION START")
+                    if playerSurface then
+                        local endpointOk, endpointResult, endpointReport = pcall(function()
+                            return selectReachableEndpoints(graph, startPosition, 16, function(node)
+                                local allowed, metadata = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
+                                return allowed == true, metadata
+                            end)
+                        end)
+                        if endpointOk then
+                            endpoints = endpointResult
+                            endpointDiagnostics = endpointReport
+                        else
+                            endpointError = tostring(endpointResult)
+                        end
+                    else
+                        endpointError = "InitialGroundUnavailable"
+                    end
+                    print("[Fix42-C] ENDPOINT SELECTION COMPLETE elapsed="
+                        .. tostring(math.floor((os.clock() - endpointStarted) * 1000) / 1000)
+                        .. " found=" .. tostring(endpoints ~= nil))
+                    if endpointError then
+                        warn("[Fix42-C] ENDPOINT SELECTION ERROR=" .. endpointError)
+                    end
+                    if endpointDiagnostics then
+                        print("[Fix42-C] endpointCandidates=" .. tostring(endpointDiagnostics.candidateComponents)
+                            .. " tested=" .. tostring(endpointDiagnostics.tested)
+                            .. " accepted=" .. tostring(endpointDiagnostics.accepted))
+                        if endpointDiagnostics.nearestCandidate then
+                            print("[Fix42-C] nearestCandidate=" .. tostring(endpointDiagnostics.nearestCandidate)
+                                .. " distance=" .. tostring(math.floor(endpointDiagnostics.nearestCandidateDistance * 100) / 100)
+                                .. " rejectReason=" .. tostring(endpointDiagnostics.nearestCandidateReason))
+                            print("[Fix42-C] rejectPart=" .. tostring(endpointDiagnostics.nearestCandidatePartName)
+                                .. " class=" .. tostring(endpointDiagnostics.nearestCandidatePartClass)
+                                .. " verticalDelta=" .. tostring(endpointDiagnostics.nearestCandidateVerticalDelta)
+                                .. " horizontalDistance=" .. tostring(endpointDiagnostics.nearestCandidateHorizontalDistance))
+                        end
+                        local reason, count
+                        for reason, count in pairs(endpointDiagnostics.rejectedByReason) do
+                            print("[Fix42-C] endpointReject " .. tostring(reason) .. "=" .. tostring(count))
+                        end
+                    end
+                    if not endpoints then
+                        warn("[Fix42-C] NO ROUTABLE COMPONENT directly reachable within 16 studs")
+                        local diagnosticOk, connectivity = pcall(function()
+                            return diagnoseNearbyConnectivity(graph, startPosition, 16)
+                        end)
+                        if not diagnosticOk then
+                            warn("[Fix42-C] CONNECTIVITY DIAGNOSTIC ERROR=" .. tostring(connectivity))
+                            connectivity = { nearby = 0, withOutgoing = 0, routable = 0,
+                                nearestOutgoing = 0, bestReachable = 0, bestSpan = 0 }
+                        end
+                        print("[Fix42-C] endpointGroundValid=" .. tostring(playerSurface ~= nil))
+                        print("[Fix42-C] nearestNode=" .. tostring(nearestId)
+                            .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
+                        print("[Fix42-C] nearbyNodes=" .. tostring(connectivity.nearby)
+                            .. " nearbyWithOutgoing=" .. tostring(connectivity.withOutgoing)
+                            .. " nearbyRoutable=" .. tostring(connectivity.routable))
+                        print("[Fix42-C] nearestOutgoing=" .. tostring(connectivity.nearestOutgoing)
+                            .. " bestReachable=" .. tostring(connectivity.bestReachable)
+                            .. " bestSpan=" .. tostring(math.floor(connectivity.bestSpan * 100) / 100))
+                        result.world:destroy()
+                    else
+                        local startId = endpoints.startId
+                        local goalId = endpoints.goalId
+                        local route = AStar.solve(graph, startId, goalId, {
+                            maxExpansions = 12000,
+                            maxRouteNodes = 2048
+                        })
+                        print("[Fix42-C] ASTAR STATUS=" .. tostring(route.status))
+                        print("[Fix42-C] reason=" .. tostring(route.reason))
+                        print("[Fix42-C] selectedStart=" .. tostring(startId)
+                            .. " goal=" .. tostring(goalId))
+                        print("[Fix42-C] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
+                        print("[Fix42-C] reachableNodes=" .. tostring(endpoints.count))
+                        print("[Fix42-C] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
+                        print("[Fix42-C] expanded=" .. tostring(route.expanded)
+                            .. " discovered=" .. tostring(route.discovered))
+            
+                        if route.status == "Success" then
+                            local kinds = { WALK = 0, SLOPE = 0, JUMP = 0, CLIMB = 0, FALL = 0 }
+                            local i
+                            for i = 1, #route.edges do
+                                local kind = route.edges[i].kind
+                                kinds[kind] = (kinds[kind] or 0) + 1
+                            end
+                            local routeValid = #route.positions == #route.nodeIds
+                                and #route.edges == #route.nodeIds - 1
+                                and #route.nodeIds >= 2
+                                and route.nodeIds[1] == startId
+                                and route.nodeIds[#route.nodeIds] == goalId
+                            print("[Fix42-C] routeNodes=" .. tostring(#route.nodeIds)
+                                .. " routeEdges=" .. tostring(#route.edges))
+                            print("[Fix42-C] routeCost=" .. tostring(route.cost))
+                            print("[Fix42-C] transitions WALK=" .. tostring(kinds.WALK)
+                                .. " SLOPE=" .. tostring(kinds.SLOPE)
+                                .. " JUMP=" .. tostring(kinds.JUMP)
+                                .. " CLIMB=" .. tostring(kinds.CLIMB)
+                                .. " FALL=" .. tostring(kinds.FALL))
+                            print("[Fix42-C] routeStructureValid=" .. tostring(routeValid))
+            
+                            if routeValid then
+                                drawRoute(graph, route, "SproutFinder_Fix42C_AStarRoute")
+                                print("[Fix42-C] ROUTE VISUALIZED")
+                                print("[Fix42-C] Character movement begins in 3 seconds")
+                                local controller = MovementController.new(
+                                    player, graph, route, result.world, result.graphConfig, {
+                                        arrivalHorizontal = 2.8,
+                                        arrivalVertical = 4.5,
+                                        stuckSeconds = 2.5,
+                                        maxEdgeSeconds = 15,
+                                        maxTotalSeconds = 100,
+                                        countdownSeconds = 3
+                                    }
+                                )
+                                local moved, movementResult = controller:run()
+                                if moved then
+                                    print("[Fix42-C] MOVEMENT STATUS=Success")
+                                    print("[Fix42-C] elapsed=" .. tostring(math.floor(movementResult.elapsed * 100) / 100))
+                                    print("[Fix42-C] verifiedEdges=" .. tostring(movementResult.routeEdges))
+                                else
+                                    warn("[Fix42-C] MOVEMENT STATUS=Aborted")
+                                    warn("[Fix42-C] reason=" .. tostring(movementResult or "UnknownAbortWithoutReason"))
+                                end
+                            else
+                                warn("[Fix42-C] ROUTE REJECTED: invalid route structure")
+                            end
+                        else
+                            warn("[Fix42-C] A* did not produce a route; movement not started")
+                        end
+                        result.world:destroy()
+                    end
+                end
+            end
+            
+        end)
+        runInProgress = false
+        if not ok then
+            warn("[Fix42-C] RUN ERROR=" .. tostring(err))
+        else
+            print("[Fix42-C] TEST RUN FINISHED")
+        end
+    end)
+    return true
 end
+
+rerunScript()
