@@ -3,7 +3,7 @@ SPROUTFINDER FIX42-C v6 COMPLETE SINGLE-FILE BUILD
 Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
 No external modules or require() calls are needed.
 Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-Fix42-C v11 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
+Fix42-C v12 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
 ]]
 local GraphModule
 do
@@ -1127,11 +1127,33 @@ function Adapter.new(options)
         return false
     end
 
+    local function safeProperty(instance, propertyName)
+        local ok, value = pcall(function() return instance[propertyName] end)
+        if ok then return value end
+        return nil
+    end
+
+    local function describeHierarchy(instance)
+        local names = {}
+        local current = instance
+        local depth = 0
+        while current and current ~= game and depth < 5 do
+            names[#names + 1] = tostring(current.Name) .. "[" .. tostring(current.ClassName) .. "]"
+            current = current.Parent
+            depth = depth + 1
+        end
+        local result = {}
+        local i
+        for i = #names, 1, -1 do result[#result + 1] = names[i] end
+        return table.concat(result, "/")
+    end
+
     function self:getClimbableDiagnostics(centerPosition, radius)
         local center = centerPosition or Vector3.new(0, 0, 0)
         local half = math.max(8, tonumber(radius) or 32)
         local params = makeOverlapParams(self:_exclusions())
         params.MaxParts = 0
+        pcall(function() params.RespectCanCollide = false end)
         local ok, parts = pcall(function()
             return self.workspace:GetPartBoundsInBox(
                 CFrame.new(center), Vector3.new(half * 2, half * 2, half * 2), params
@@ -1145,10 +1167,14 @@ function Adapter.new(options)
             ladderSurfaces = 0,
             climbableAttributes = 0,
             ladderNamedParts = 0,
+            structuralCandidateCount = 0,
             examples = {},
+            structuralCandidates = {},
             error = ok and nil or tostring(parts),
         }
         if not ok or type(parts) ~= "table" then return result end
+
+        local candidates = {}
         local i, part, climbable, reason, lowerName
         for i = 1, #parts do
             part = parts[i]
@@ -1169,14 +1195,81 @@ function Adapter.new(options)
                     or string.find(lowerName, "climb", 1, true) then
                     result.ladderNamedParts = result.ladderNamedParts + 1
                 end
-                if (#result.examples < 12) and (climbable
+
+                local size = safeProperty(part, "Size")
+                local cf = safeProperty(part, "CFrame")
+                local material = safeProperty(part, "Material")
+                local canCollide = safeProperty(part, "CanCollide")
+                local canQuery = safeProperty(part, "CanQuery")
+                local transparency = safeProperty(part, "Transparency")
+                local dims = nil
+                local minDim, maxDim, midDim, verticalAxisDot = 0, 0, 0, 0
+                if size then
+                    dims = { size.X, size.Y, size.Z }
+                    table.sort(dims)
+                    minDim, midDim, maxDim = dims[1], dims[2], dims[3]
+                    if cf then
+                        local axes = { cf.RightVector, cf.UpVector, cf.LookVector }
+                        local j
+                        for j = 1, #axes do
+                            local dot = math.abs(axes[j]:Dot(Vector3.new(0, 1, 0)))
+                            if dot > verticalAxisDot then verticalAxisDot = dot end
+                        end
+                    end
+                end
+                local slenderness = (maxDim > 0) and (minDim / maxDim) or 1
+                local score = 0
+                if maxDim >= 4 then score = score + math.min(maxDim, 40) end
+                if slenderness <= 0.25 then score = score + 18
+                elseif slenderness <= 0.40 then score = score + 9 end
+                if verticalAxisDot >= 0.85 then score = score + 12
+                elseif verticalAxisDot >= 0.65 then score = score + 6 end
+                if maxDim >= 6 and midDim <= 4 then score = score + 8 end
+                if climbable then score = score + 100 end
+
+                local entry = {
+                    score = score,
+                    name = tostring(part.Name),
+                    className = tostring(part.ClassName),
+                    hierarchy = describeHierarchy(part),
+                    size = size and (string.format("%.2f,%.2f,%.2f", size.X, size.Y, size.Z)) or "unknown",
+                    minDimension = minDim,
+                    maxDimension = maxDim,
+                    verticalAxisDot = verticalAxisDot,
+                    material = material and tostring(material) or "unknown",
+                    canCollide = canCollide,
+                    canQuery = canQuery,
+                    transparency = transparency,
+                    climbable = climbable and true or false,
+                    climbReason = reason,
+                }
+                if score >= 18 then candidates[#candidates + 1] = entry end
+
+                if (#result.examples < 16) and (climbable
                     or string.find(lowerName, "ladder", 1, true)
                     or string.find(lowerName, "climb", 1, true)) then
-                    result.examples[#result.examples + 1] = tostring(part.Name)
-                        .. "[" .. tostring(part.ClassName) .. "]"
+                    result.examples[#result.examples + 1] = entry.hierarchy
+                        .. " size=" .. entry.size
                         .. (climbable and "=" .. tostring(reason) or "=NAME_ONLY")
                 end
             end
+        end
+
+        table.sort(candidates, function(a, b)
+            if a.score == b.score then return a.maxDimension > b.maxDimension end
+            return a.score > b.score
+        end)
+        result.structuralCandidateCount = #candidates
+        for i = 1, math.min(#candidates, 20) do
+            local c = candidates[i]
+            result.structuralCandidates[#result.structuralCandidates + 1] =
+                c.hierarchy .. " size=" .. c.size
+                .. " material=" .. c.material
+                .. " collide=" .. tostring(c.canCollide)
+                .. " query=" .. tostring(c.canQuery)
+                .. " verticalAxis=" .. string.format("%.2f", c.verticalAxisDot)
+                .. " slenderness=" .. string.format("%.2f", (c.maxDimension > 0 and c.minDimension / c.maxDimension or 1))
+                .. " score=" .. tostring(c.score)
         end
         return result
     end
@@ -2429,7 +2522,7 @@ end
 
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v11"
+local FIX42C_BUILD_VERSION = "Fix42-C v12"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
@@ -2536,6 +2629,11 @@ rerunScript = function()
                         print("[Fix42-C] nearbyLadderSurfaces=" .. tostring(climbScan.ladderSurfaces or 0))
                         print("[Fix42-C] nearbyClimbableAttributes=" .. tostring(climbScan.climbableAttributes or 0))
                         print("[Fix42-C] nearbyLadderNamedParts=" .. tostring(climbScan.ladderNamedParts or 0))
+                        print("[Fix42-C] nearbyStructuralCandidates=" .. tostring(climbScan.structuralCandidateCount or 0))
+                        local structuralCandidates = climbScan.structuralCandidates or {}
+                        for i = 1, #structuralCandidates do
+                            print("[Fix42-C] structuralCandidate " .. tostring(structuralCandidates[i]))
+                        end
                         local climbExamples = climbScan.examples or {}
                         for i = 1, #climbExamples do
                             print("[Fix42-C] climbObject " .. tostring(climbExamples[i]))
