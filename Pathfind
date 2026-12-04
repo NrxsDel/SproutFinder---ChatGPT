@@ -380,6 +380,16 @@ function Fix42A:_getNeighborNodeIds(node)
         {1, -1},  {1, 0},  {1, 1},
     }
     local i, offset, cellKey, ids, j
+    -- Include other sampled surfaces in the same cell; exclude the source node.
+    cellKey = makeCellKey(node.cellX, node.cellZ)
+    ids = self.cells[cellKey]
+    if ids then
+        for j = 1, #ids do
+            if ids[j] ~= node.id then
+                result[#result + 1] = ids[j]
+            end
+        end
+    end
     for i = 1, #offsets do
         offset = offsets[i]
         dx = node.cellX + offset[1]
@@ -1962,6 +1972,9 @@ else
             print("[Fix42-C] graphValid=" .. tostring(report.valid))
             print("[Fix42-C] nodes=" .. tostring(report.status.nodeCount))
             print("[Fix42-C] transitions=" .. tostring(report.status.stats.acceptedTransitions))
+            print("[Fix42-C] candidateTransitions=" .. tostring(report.status.stats.candidateTransitions))
+            print("[Fix42-C] rejectedTransitions=" .. tostring(report.status.stats.rejectedTransitions))
+            print("[Fix42-C] adapterErrors=" .. tostring(report.status.stats.adapterErrors))
             print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
         end
     })
