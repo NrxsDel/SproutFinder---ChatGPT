@@ -1,9 +1,9 @@
 --[[
-SPROUTFINDER FIX42-C v5 COMPLETE SINGLE-FILE BUILD
+SPROUTFINDER FIX42-C v6 COMPLETE SINGLE-FILE BUILD
 Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
 No external modules or require() calls are needed.
 Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-Fix42-C v5 adds visible runtime version identification and guarded diagnostics for endpoint selection and transition revalidation.
+Fix42-C v6 adds detailed endpoint rejection diagnostics, a touch-friendly visual console with Copy/Paste/Clear/Add controls, and a middle-right version label.
 ]]
 local GraphModule
 do
@@ -947,7 +947,7 @@ function Adapter.new(options)
 
         if transitionKind == "WALK" or transitionKind == "SLOPE" then
             if math.abs(verticalDelta) > (config.maxWalkStep or 3.5) then
-                return false, { reason = "WALK_STEP_EXCEEDED", verticalDelta = verticalDelta }
+                return false, { reason = "WALK_STEP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
             end
             local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, transitionKind)
             if not clear then
@@ -1591,30 +1591,57 @@ local function reachableComponent(graph, startId)
     return selected, #queue, selectedDistance
 end
 
--- Evaluate every possible directed start component. An isolated nearest node
--- must not collapse the test into a trivial start==goal success.
+-- Evaluate every directed component and retain precise reasons when a nearby
+-- component cannot be connected to the player's measured ground surface.
 local function selectReachableEndpoints(graph, playerPosition, maxStartDistance, canStart)
     local best = nil
+    local diagnostics = {
+        candidateComponents = 0, tested = 0, accepted = 0,
+        rejectedByReason = {}, nearestCandidate = nil,
+        nearestCandidateDistance = math.huge, nearestCandidateReason = nil,
+        nearestCandidatePartName = nil, nearestCandidatePartClass = nil,
+        nearestCandidateVerticalDelta = nil, nearestCandidateHorizontalDistance = nil,
+    }
     local id
     for id in pairs(graph.nodes) do
         local goalId, count, span = reachableComponent(graph, id)
         local distance = positionDistance(graph.nodes[id], playerPosition)
-        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16)
-            and (not canStart or canStart(graph.nodes[id])) then
-            local candidate = {
-                startId = id, goalId = goalId, count = count,
-                span = span, distance = distance
-            }
-            if not best
-                or candidate.count > best.count
-                or (candidate.count == best.count and candidate.span > best.span + 0.001)
-                or (candidate.count == best.count and math.abs(candidate.span - best.span) <= 0.001
-                    and candidate.distance < best.distance) then
-                best = candidate
+        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16) then
+            diagnostics.candidateComponents = diagnostics.candidateComponents + 1
+            diagnostics.tested = diagnostics.tested + 1
+            local allowed, metadata = true, nil
+            if canStart then
+                allowed, metadata = canStart(graph.nodes[id])
+            end
+            if allowed == true then
+                diagnostics.accepted = diagnostics.accepted + 1
+                local candidate = {
+                    startId = id, goalId = goalId, count = count,
+                    span = span, distance = distance
+                }
+                if not best
+                    or candidate.count > best.count
+                    or (candidate.count == best.count and candidate.span > best.span + 0.001)
+                    or (candidate.count == best.count and math.abs(candidate.span - best.span) <= 0.001
+                        and candidate.distance < best.distance) then
+                    best = candidate
+                end
+            else
+                local reason = type(metadata) == "table" and metadata.reason or "DIRECT_APPROACH_REJECTED"
+                diagnostics.rejectedByReason[reason] = (diagnostics.rejectedByReason[reason] or 0) + 1
+                if distance < diagnostics.nearestCandidateDistance then
+                    diagnostics.nearestCandidate = id
+                    diagnostics.nearestCandidateDistance = distance
+                    diagnostics.nearestCandidateReason = reason
+                    diagnostics.nearestCandidatePartName = type(metadata) == "table" and metadata.partName or nil
+                    diagnostics.nearestCandidatePartClass = type(metadata) == "table" and metadata.partClass or nil
+                    diagnostics.nearestCandidateVerticalDelta = type(metadata) == "table" and metadata.verticalDelta or nil
+                    diagnostics.nearestCandidateHorizontalDistance = type(metadata) == "table" and metadata.horizontalDistance or nil
+                end
             end
         end
     end
-    return best
+    return best, diagnostics
 end
 
 local function diagnoseNearbyConnectivity(graph, playerPosition, radius)
@@ -1978,9 +2005,221 @@ function MovementController:run()
     }
 end
 
+-- Touch-friendly visual console. Executor clipboard APIs are optional:
+-- setclipboard/getclipboard are used when available; otherwise the PASTE button
+-- focuses the editable input so Android's native paste action can be used.
+local function createVisualConsole(player)
+    local nativePrint, nativeWarn = print, warn
+    local logLines = {}
+    local maxLogLines = 350
+    local consoleGui = nil
+    local outputLabel = nil
+    local outputScroll = nil
+    local inputBox = nil
+    local statusLabel = nil
+    local appendLog
+
+    local function safeClipboardWrite(value)
+        if type(setclipboard) == "function" then
+            local ok, err = pcall(setclipboard, value)
+            return ok, err
+        end
+        return false, "setclipboard unavailable"
+    end
+
+    local function safeClipboardRead()
+        if type(getclipboard) == "function" then
+            local ok, value = pcall(getclipboard)
+            if ok and type(value) == "string" then return true, value end
+            return false, value
+        end
+        return false, "getclipboard unavailable"
+    end
+
+    appendLog = function(message)
+        local line = tostring(message)
+        logLines[#logLines + 1] = line
+        while #logLines > maxLogLines do table.remove(logLines, 1) end
+        if outputLabel and outputScroll then
+            outputLabel.Text = table.concat(logLines, "\n")
+            task.defer(function()
+                if outputLabel and outputScroll then
+                    local bounds = outputLabel.TextBounds
+                    outputLabel.Size = UDim2.new(1, -8, 0, math.max(bounds.Y + 10, 30))
+                    outputScroll.CanvasSize = UDim2.new(0, 0, 0, outputLabel.AbsoluteSize.Y + 8)
+                    outputScroll.CanvasPosition = Vector2.new(0, math.max(0, outputScroll.AbsoluteCanvasSize.Y - outputScroll.AbsoluteWindowSize.Y))
+                end
+            end)
+        end
+    end
+
+    local ok, err = pcall(function()
+        local playerGui = player:WaitForChild("PlayerGui", 10)
+        if not playerGui then error("PlayerGuiUnavailable") end
+        local previous = playerGui:FindFirstChild("SproutFinderVisualConsole")
+        if previous then previous:Destroy() end
+
+        consoleGui = Instance.new("ScreenGui")
+        consoleGui.Name = "SproutFinderVisualConsole"
+        consoleGui.ResetOnSpawn = false
+        consoleGui.IgnoreGuiInset = true
+        consoleGui.DisplayOrder = 9998
+
+        local panel = Instance.new("Frame")
+        panel.Name = "ConsolePanel"
+        panel.AnchorPoint = Vector2.new(0, 1)
+        panel.Position = UDim2.new(0, 10, 1, -10)
+        panel.Size = UDim2.new(0.72, 0, 0, 238)
+        panel.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
+        panel.BackgroundTransparency = 0.08
+        panel.BorderSizePixel = 0
+        panel.Parent = consoleGui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = panel
+
+        local title = Instance.new("TextLabel")
+        title.BackgroundTransparency = 1
+        title.Position = UDim2.new(0, 8, 0, 4)
+        title.Size = UDim2.new(1, -16, 0, 22)
+        title.Font = Enum.Font.GothamBold
+        title.Text = "SPROUTFINDER VISUAL CONSOLE"
+        title.TextColor3 = Color3.fromRGB(235, 240, 248)
+        title.TextSize = 12
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.Parent = panel
+
+        outputScroll = Instance.new("ScrollingFrame")
+        outputScroll.Name = "Output"
+        outputScroll.Position = UDim2.new(0, 8, 0, 30)
+        outputScroll.Size = UDim2.new(1, -16, 1, -92)
+        outputScroll.BackgroundColor3 = Color3.fromRGB(7, 9, 13)
+        outputScroll.BackgroundTransparency = 0.05
+        outputScroll.BorderSizePixel = 0
+        outputScroll.ScrollBarThickness = 5
+        outputScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+        outputScroll.Parent = panel
+
+        outputLabel = Instance.new("TextLabel")
+        outputLabel.Name = "LogText"
+        outputLabel.BackgroundTransparency = 1
+        outputLabel.Position = UDim2.new(0, 4, 0, 4)
+        outputLabel.Size = UDim2.new(1, -8, 0, 30)
+        outputLabel.Font = Enum.Font.Code
+        outputLabel.Text = "SproutFinder console ready.\n"
+        outputLabel.TextColor3 = Color3.fromRGB(210, 225, 240)
+        outputLabel.TextSize = 11
+        outputLabel.TextWrapped = true
+        outputLabel.TextXAlignment = Enum.TextXAlignment.Left
+        outputLabel.TextYAlignment = Enum.TextYAlignment.Top
+        outputLabel.Parent = outputScroll
+
+        inputBox = Instance.new("TextBox")
+        inputBox.Name = "PasteInput"
+        inputBox.Position = UDim2.new(0, 8, 1, -56)
+        inputBox.Size = UDim2.new(1, -16, 0, 24)
+        inputBox.BackgroundColor3 = Color3.fromRGB(35, 40, 50)
+        inputBox.BorderSizePixel = 0
+        inputBox.ClearTextOnFocus = false
+        inputBox.Font = Enum.Font.Code
+        inputBox.PlaceholderText = "Paste text here (or tap PASTE)"
+        inputBox.Text = ""
+        inputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+        inputBox.TextSize = 11
+        inputBox.TextXAlignment = Enum.TextXAlignment.Left
+        inputBox.Parent = panel
+
+        local function makeButton(name, text, xScale, widthScale, callback)
+            local button = Instance.new("TextButton")
+            button.Name = name
+            button.Position = UDim2.new(xScale, 8, 1, -27)
+            button.Size = UDim2.new(widthScale, -10, 0, 22)
+            button.BackgroundColor3 = Color3.fromRGB(55, 75, 100)
+            button.BorderSizePixel = 0
+            button.Font = Enum.Font.GothamBold
+            button.Text = text
+            button.TextColor3 = Color3.fromRGB(255, 255, 255)
+            button.TextSize = 10
+            button.Parent = panel
+            button.Activated:Connect(callback)
+            return button
+        end
+
+        statusLabel = Instance.new("TextLabel")
+        statusLabel.BackgroundTransparency = 1
+        statusLabel.Position = UDim2.new(0, 8, 1, -76)
+        statusLabel.Size = UDim2.new(1, -16, 0, 16)
+        statusLabel.Font = Enum.Font.Gotham
+        statusLabel.Text = "Ready"
+        statusLabel.TextColor3 = Color3.fromRGB(165, 190, 215)
+        statusLabel.TextSize = 9
+        statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+        statusLabel.Parent = panel
+
+        makeButton("CopyButton", "COPY", 0, 0.24, function()
+            local fullText = table.concat(logLines, "\n")
+            local copied, copyError = safeClipboardWrite(fullText)
+            if not copied and inputBox then
+                inputBox.Text = fullText
+                inputBox:CaptureFocus()
+            end
+            if statusLabel then
+                statusLabel.Text = copied and "Console copied to clipboard"
+                    or "Clipboard API unavailable: select text in input to copy"
+            end
+        end)
+        makeButton("PasteButton", "PASTE", 0.25, 0.24, function()
+            local pasted, value = safeClipboardRead()
+            if pasted then
+                inputBox.Text = value
+                if statusLabel then statusLabel.Text = "Clipboard loaded into input" end
+            else
+                if statusLabel then statusLabel.Text = "Tap input, then use Android Paste" end
+                inputBox:CaptureFocus()
+            end
+        end)
+        makeButton("AddButton", "ADD", 0.50, 0.24, function()
+            if inputBox.Text ~= "" then
+                appendLog("[PASTED INPUT] " .. inputBox.Text)
+                inputBox.Text = ""
+                if statusLabel then statusLabel.Text = "Input added to console" end
+            end
+        end)
+        makeButton("ClearButton", "CLEAR", 0.75, 0.24, function()
+            logLines = {}
+            if outputLabel then outputLabel.Text = "Console cleared." end
+            if statusLabel then statusLabel.Text = "Console cleared" end
+        end)
+
+        consoleGui.Parent = playerGui
+    end)
+
+    if not ok then
+        nativeWarn("[Fix42-C] VISUAL CONSOLE ERROR=" .. tostring(err))
+    end
+
+    local function joinArgs(...)
+        local values = {}
+        for i = 1, select("#", ...) do values[i] = tostring(select(i, ...)) end
+        return table.concat(values, " ")
+    end
+    print = function(...)
+        local message = joinArgs(...)
+        appendLog(message)
+        nativePrint(message)
+    end
+    warn = function(...)
+        local message = joinArgs(...)
+        appendLog("[WARN] " .. message)
+        nativeWarn(message)
+    end
+    appendLog("[Fix42-C] Visual console initialized. Copy/Paste/Clear/Add controls ready.")
+end
+
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v5"
+local FIX42C_BUILD_VERSION = "Fix42-C v6"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
@@ -1996,9 +2235,9 @@ local function createVersionLabel(player)
 
         local label = Instance.new("TextLabel")
         label.Name = "BuildVersion"
-        label.AnchorPoint = Vector2.new(0, 0)
-        label.Position = UDim2.new(0, 10, 0, 10)
-        label.Size = UDim2.new(0, 220, 0, 30)
+        label.AnchorPoint = Vector2.new(1, 0.5)
+        label.Position = UDim2.new(1, -12, 0.5, 0)
+        label.Size = UDim2.new(0, 230, 0, 34)
         label.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
         label.BackgroundTransparency = 0.18
         label.BorderSizePixel = 0
@@ -2020,6 +2259,7 @@ end
 -- Build graph, calculate a route, then execute it with monitored Humanoid movement.
 -- Run only one copy of this test at a time; overlapping executions produce mixed diagnostics and competing movement commands.
 local player = game:GetService("Players").LocalPlayer
+if player then createVisualConsole(player) end
 print("[Fix42-C] BUILD VERSION=" .. FIX42C_BUILD_VERSION)
 if player then createVersionLabel(player) end
 local character = player and player.Character
@@ -2080,18 +2320,20 @@ else
             warn("[Fix42-C] initialGround=Invalid reason=" .. tostring(startGroundDiagnostic))
         end
         local endpoints = nil
+        local endpointDiagnostics = nil
         local endpointError = nil
         local endpointStarted = os.clock()
         print("[Fix42-C] ENDPOINT SELECTION START")
         if playerSurface then
-            local endpointOk, endpointResult = pcall(function()
+            local endpointOk, endpointResult, endpointReport = pcall(function()
                 return selectReachableEndpoints(graph, startPosition, 16, function(node)
-                    local allowed = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
-                    return allowed == true
+                    local allowed, metadata = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
+                    return allowed == true, metadata
                 end)
             end)
             if endpointOk then
                 endpoints = endpointResult
+                endpointDiagnostics = endpointReport
             else
                 endpointError = tostring(endpointResult)
             end
@@ -2103,6 +2345,24 @@ else
             .. " found=" .. tostring(endpoints ~= nil))
         if endpointError then
             warn("[Fix42-C] ENDPOINT SELECTION ERROR=" .. endpointError)
+        end
+        if endpointDiagnostics then
+            print("[Fix42-C] endpointCandidates=" .. tostring(endpointDiagnostics.candidateComponents)
+                .. " tested=" .. tostring(endpointDiagnostics.tested)
+                .. " accepted=" .. tostring(endpointDiagnostics.accepted))
+            if endpointDiagnostics.nearestCandidate then
+                print("[Fix42-C] nearestCandidate=" .. tostring(endpointDiagnostics.nearestCandidate)
+                    .. " distance=" .. tostring(math.floor(endpointDiagnostics.nearestCandidateDistance * 100) / 100)
+                    .. " rejectReason=" .. tostring(endpointDiagnostics.nearestCandidateReason))
+                print("[Fix42-C] rejectPart=" .. tostring(endpointDiagnostics.nearestCandidatePartName)
+                    .. " class=" .. tostring(endpointDiagnostics.nearestCandidatePartClass)
+                    .. " verticalDelta=" .. tostring(endpointDiagnostics.nearestCandidateVerticalDelta)
+                    .. " horizontalDistance=" .. tostring(endpointDiagnostics.nearestCandidateHorizontalDistance))
+            end
+            local reason, count
+            for reason, count in pairs(endpointDiagnostics.rejectedByReason) do
+                print("[Fix42-C] endpointReject " .. tostring(reason) .. "=" .. tostring(count))
+            end
         end
         if not endpoints then
             warn("[Fix42-C] NO ROUTABLE COMPONENT directly reachable within 16 studs")
