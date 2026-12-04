@@ -1,0 +1,1237 @@
+--[[
+SproutFinder Fix42-A COMPLETE SINGLE-FILE BUILD
+Contains: Navigation Graph + Bee Swarm World Adapter + In-Game Test Harness.
+No external module files or require() calls are needed.
+Runtime: Roblox client environment (Delta). Source avoids Luau-only syntax.
+This build scans and visualizes terrain only; it does not move the character.
+]]
+local GraphModule
+do
+--[[
+    SproutFinder Fix42-A: Incremental 3D Navigation Graph
+    Language: Standard Lua 5.1-compatible syntax
+
+    PURPOSE
+      Builds a surface-aware graph from a supplied world adapter. The graph
+      represents sampled 3D surfaces and only adds transitions that the adapter
+      confirms are physically traversable.
+
+    IMPORTANT
+      This module deliberately contains no Roblox/Luau syntax. A Roblox-side
+      adapter must translate Workspace raycasts, overlap/clearance queries, and
+      climbable-object detection into the plain-Lua data contract below.
+
+    WORLD ADAPTER CONTRACT
+      world:sampleSurfaces(x, z, config) -> array of surfaces
+        Each surface is a table:
+          x, y, z       required finite numbers
+          nx, ny, nz    optional surface normal; defaults to (0, 1, 0)
+          clear         must be true to accept the surface
+          flowerTop     true if this surface belongs to a FlowerTop object
+          surfaceKey    optional stable identifier
+          metadata      optional adapter-owned data
+
+      world:canTraverse(fromSurface, toSurface, transitionKind, config)
+        -> true/false [, metadata]
+        Must perform the appropriate clearance/obstruction/landing checks.
+        It must ignore FlowerTop in every query and must not treat it as ground.
+
+      world:hasClimbableLink(fromSurface, toSurface, config) -> true/false
+        Must confirm a real climbable connection, not merely a nearby wall.
+
+    INCREMENTAL USE
+      local builder = Fix42A.new(config, world)
+      while not builder:isDone() do
+          local status = builder:step(40) -- at most 40 work units this call
+          -- yield/wait between calls in the host runtime
+      end
+      local graph = builder:getGraph()
+
+    A work unit is one sampled grid cell or one candidate node-pair check.
+]]
+
+local Fix42A = {}
+Fix42A.VERSION = "42-A.1"
+
+local DEFAULTS = {
+    minX = -128,
+    maxX = 128,
+    minZ = -128,
+    maxZ = 128,
+    cellSize = 8,
+    maxSurfacesPerCell = 8,
+    minNormalY = 0.70,
+    maxSlopeDegrees = 45,
+    slopeTransitionDegrees = 8,
+    maxWalkStep = 3.5,
+    maxJumpRise = 12,
+    maxJumpHorizontal = 12,
+    maxFallDrop = 28,
+    maxFallHorizontal = 12,
+    maxNeighborHorizontal = 12,
+    maxVerticalDifference = 32,
+    walkCostMultiplier = 1.0,
+    slopeCostMultiplier = 1.15,
+    jumpCostMultiplier = 1.35,
+    climbCostMultiplier = 1.6,
+    fallCostMultiplier = 1.1,
+    verticalCostMultiplier = 0.15,
+    maxCandidateNodesPerNode = 64,
+}
+
+local VALID_TRANSITIONS = {
+    WALK = true,
+    SLOPE = true,
+    JUMP = true,
+    CLIMB = true,
+    FALL = true,
+}
+
+local function copyTable(source)
+    local result = {}
+    local key, value
+    for key, value in pairs(source) do
+        result[key] = value
+    end
+    return result
+end
+
+local function mergeConfig(userConfig)
+    local config = copyTable(DEFAULTS)
+    if type(userConfig) == "table" then
+        local key, value
+        for key, value in pairs(userConfig) do
+            config[key] = value
+        end
+    end
+    return config
+end
+
+local function isFiniteNumber(value)
+    return type(value) == "number"
+       and value == value
+       and value ~= math.huge
+       and value ~= -math.huge
+end
+
+local function validPosition(surface)
+    return type(surface) == "table"
+       and isFiniteNumber(surface.x)
+       and isFiniteNumber(surface.y)
+       and isFiniteNumber(surface.z)
+end
+
+local function distance3(a, b)
+    local dx = b.x - a.x
+    local dy = b.y - a.y
+    local dz = b.z - a.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function horizontalDistance(a, b)
+    local dx = b.x - a.x
+    local dz = b.z - a.z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function clamp(value, low, high)
+    if value < low then return low end
+    if value > high then return high end
+    return value
+end
+
+local function slopeDegrees(surface)
+    local ny = surface.ny
+    if not isFiniteNumber(ny) then ny = 1 end
+    ny = clamp(ny, -1, 1)
+    return math.deg(math.acos(ny))
+end
+
+local function makeCellKey(ix, iz)
+    return tostring(ix) .. ":" .. tostring(iz)
+end
+
+local function makeNodeId(ix, iz, layer)
+    return "n:" .. tostring(ix) .. ":" .. tostring(iz) .. ":" .. tostring(layer)
+end
+
+local function surfaceIsRejected(surface, config)
+    if surface.clear ~= true then return true end
+    if surface.flowerTop == true then return true end
+    if surface.instanceName == "FlowerTop" then return true end
+    if surface.name == "FlowerTop" then return true end
+
+    local ny = surface.ny
+    if not isFiniteNumber(ny) then ny = 1 end
+    if ny < config.minNormalY then return true end
+
+    if slopeDegrees(surface) > config.maxSlopeDegrees then return true end
+    return false
+end
+
+local function edgeCost(fromSurface, toSurface, kind, config)
+    local length = distance3(fromSurface, toSurface)
+    local multiplier = config.walkCostMultiplier
+    if kind == "SLOPE" then
+        multiplier = config.slopeCostMultiplier
+    elseif kind == "JUMP" then
+        multiplier = config.jumpCostMultiplier
+    elseif kind == "CLIMB" then
+        multiplier = config.climbCostMultiplier
+    elseif kind == "FALL" then
+        multiplier = config.fallCostMultiplier
+    end
+
+    local vertical = math.abs(toSurface.y - fromSurface.y)
+    return length * multiplier + vertical * config.verticalCostMultiplier
+end
+
+local function callAdapter(world, methodName, ...)
+    local method = world[methodName]
+    if type(method) ~= "function" then
+        return false, "Missing world adapter method: " .. methodName
+    end
+
+    local ok, first, second = pcall(method, world, ...)
+    if not ok then
+        return false, "Adapter error in " .. methodName .. ": " .. tostring(first)
+    end
+    return true, first, second
+end
+
+function Fix42A.validateConfig(config)
+    local errors = {}
+    local numericPositive = {
+        "cellSize", "maxSurfacesPerCell", "maxNeighborHorizontal",
+        "maxVerticalDifference", "maxCandidateNodesPerNode"
+    }
+    local i, key
+    for i = 1, #numericPositive do
+        key = numericPositive[i]
+        if not isFiniteNumber(config[key]) or config[key] <= 0 then
+            errors[#errors + 1] = key .. " must be a positive finite number"
+        end
+    end
+
+    if not isFiniteNumber(config.minX) or not isFiniteNumber(config.maxX)
+       or config.minX >= config.maxX then
+        errors[#errors + 1] = "minX/maxX bounds are invalid"
+    end
+    if not isFiniteNumber(config.minZ) or not isFiniteNumber(config.maxZ)
+       or config.minZ >= config.maxZ then
+        errors[#errors + 1] = "minZ/maxZ bounds are invalid"
+    end
+    if not isFiniteNumber(config.minNormalY) or config.minNormalY < -1
+       or config.minNormalY > 1 then
+        errors[#errors + 1] = "minNormalY must be between -1 and 1"
+    end
+    if not isFiniteNumber(config.maxSlopeDegrees) or config.maxSlopeDegrees < 0
+       or config.maxSlopeDegrees > 90 then
+        errors[#errors + 1] = "maxSlopeDegrees must be between 0 and 90"
+    end
+    return #errors == 0, errors
+end
+
+function Fix42A.new(userConfig, world)
+    local config = mergeConfig(userConfig)
+    local valid, errors = Fix42A.validateConfig(config)
+    if not valid then
+        return nil, "Invalid configuration: " .. table.concat(errors, "; ")
+    end
+    if type(world) ~= "table" then
+        return nil, "A world adapter table is required"
+    end
+    if type(world.sampleSurfaces) ~= "function" then
+        return nil, "world.sampleSurfaces is required"
+    end
+    if type(world.canTraverse) ~= "function" then
+        return nil, "world.canTraverse is required"
+    end
+    if type(world.hasClimbableLink) ~= "function" then
+        return nil, "world.hasClimbableLink is required"
+    end
+
+    local builder = {
+        config = config,
+        world = world,
+        phase = "SAMPLE",
+        done = false,
+        failed = false,
+        error = nil,
+        nextX = config.minX,
+        nextZ = config.minZ,
+        ix = 0,
+        iz = 0,
+        nodes = {},
+        edges = {},
+        cells = {},
+        nodeOrder = {},
+        sampleIndex = 1,
+        edgeNodeIndex = 1,
+        candidateIndex = 1,
+        stats = {
+            sampledCells = 0,
+            acceptedSurfaces = 0,
+            rejectedSurfaces = 0,
+            candidateTransitions = 0,
+            acceptedTransitions = 0,
+            rejectedTransitions = 0,
+            adapterErrors = 0,
+        },
+        graph = {
+            nodes = {},
+            edges = {},
+            revision = 1,
+            metadata = {
+                builderVersion = Fix42A.VERSION,
+                config = copyTable(config),
+            },
+        },
+    }
+    return setmetatable(builder, { __index = Fix42A })
+end
+
+function Fix42A:isDone()
+    return self.done == true
+end
+
+function Fix42A:getStatus()
+    return {
+        phase = self.phase,
+        done = self.done,
+        failed = self.failed,
+        error = self.error,
+        stats = copyTable(self.stats),
+        nodeCount = #self.nodeOrder,
+    }
+end
+
+function Fix42A:_fail(message)
+    self.failed = true
+    self.done = true
+    self.phase = "FAILED"
+    self.error = tostring(message)
+end
+
+function Fix42A:_sampleCell()
+    local config = self.config
+    local x = self.nextX
+    local z = self.nextZ
+    local ok, surfaces, adapterError = callAdapter(self.world, "sampleSurfaces", x, z, config)
+    self.stats.sampledCells = self.stats.sampledCells + 1
+    if not ok then
+        self.stats.adapterErrors = self.stats.adapterErrors + 1
+        self:_fail(surfaces)
+        return
+    end
+    if type(surfaces) ~= "table" then
+        self:_fail("sampleSurfaces must return an array of surfaces")
+        return
+    end
+
+    self.ix = math.floor((x - config.minX) / config.cellSize) + 1
+    local cellKey = makeCellKey(self.ix, self.iz)
+    local accepted = {}
+    local i, surface
+    for i = 1, math.min(#surfaces, config.maxSurfacesPerCell) do
+        surface = surfaces[i]
+        if validPosition(surface) and not surfaceIsRejected(surface, config) then
+            local nodeId = makeNodeId(self.ix, self.iz, #accepted + 1)
+            local normalized = copyTable(surface)
+            normalized.nx = isFiniteNumber(surface.nx) and surface.nx or 0
+            normalized.ny = isFiniteNumber(surface.ny) and surface.ny or 1
+            normalized.nz = isFiniteNumber(surface.nz) and surface.nz or 0
+            normalized.id = nodeId
+            normalized.cellX = self.ix
+            normalized.cellZ = self.iz
+            self.graph.nodes[nodeId] = normalized
+            self.graph.edges[nodeId] = {}
+            self.nodes[nodeId] = normalized
+            self.nodeOrder[#self.nodeOrder + 1] = nodeId
+            accepted[#accepted + 1] = nodeId
+            self.stats.acceptedSurfaces = self.stats.acceptedSurfaces + 1
+        else
+            self.stats.rejectedSurfaces = self.stats.rejectedSurfaces + 1
+        end
+    end
+    self.cells[cellKey] = accepted
+
+    self.nextX = self.nextX + config.cellSize
+    if self.nextX > config.maxX then
+        self.nextX = config.minX
+        self.nextZ = self.nextZ + config.cellSize
+        self.ix = 0
+        self.iz = self.iz + 1
+    end
+    if self.nextZ > config.maxZ then
+        self.phase = "CONNECT"
+        self.edgeNodeIndex = 1
+        self.candidateIndex = 1
+        self.candidateList = nil
+    end
+end
+
+function Fix42A:_getNeighborNodeIds(node)
+    local result = {}
+    local dx, dz, layer
+    local offsets = {
+        {-1, -1}, {-1, 0}, {-1, 1},
+        {0, -1},           {0, 1},
+        {1, -1},  {1, 0},  {1, 1},
+    }
+    local i, offset, cellKey, ids, j
+    for i = 1, #offsets do
+        offset = offsets[i]
+        dx = node.cellX + offset[1]
+        dz = node.cellZ + offset[2]
+        cellKey = makeCellKey(dx, dz)
+        ids = self.cells[cellKey]
+        if ids then
+            for j = 1, #ids do
+                result[#result + 1] = ids[j]
+            end
+        end
+    end
+    return result
+end
+
+function Fix42A:_tryTransition(fromNode, toNode)
+    if fromNode.id == toNode.id then return end
+    local config = self.config
+    local horizontal = horizontalDistance(fromNode, toNode)
+    local vertical = toNode.y - fromNode.y
+    local absoluteVertical = math.abs(vertical)
+
+    if horizontal > config.maxNeighborHorizontal
+       or absoluteVertical > config.maxVerticalDifference then
+        return
+    end
+
+    local kind = nil
+    local climbable = false
+    local slope = math.max(slopeDegrees(fromNode), slopeDegrees(toNode))
+
+    if absoluteVertical <= config.maxWalkStep then
+        if slope >= config.slopeTransitionDegrees then
+            kind = "SLOPE"
+        else
+            kind = "WALK"
+        end
+    elseif vertical > 0 then
+        if vertical <= config.maxJumpRise and horizontal <= config.maxJumpHorizontal then
+            kind = "JUMP"
+        end
+    else
+        if absoluteVertical <= config.maxFallDrop and horizontal <= config.maxFallHorizontal then
+            kind = "FALL"
+        end
+    end
+
+    local hasClimb = false
+    if kind ~= "WALK" and kind ~= "SLOPE" then
+        local climbOk, climbResult = callAdapter(self.world, "hasClimbableLink", fromNode, toNode, config)
+        if not climbOk then
+            self.stats.adapterErrors = self.stats.adapterErrors + 1
+            return
+        end
+        hasClimb = climbResult == true
+    end
+    if hasClimb then
+        kind = "CLIMB"
+        climbable = true
+    end
+
+    if not kind or not VALID_TRANSITIONS[kind] then return end
+    self.stats.candidateTransitions = self.stats.candidateTransitions + 1
+
+    local ok, canPass, metadata = callAdapter(
+        self.world, "canTraverse", fromNode, toNode, kind, config
+    )
+    if not ok then
+        self.stats.adapterErrors = self.stats.adapterErrors + 1
+        return
+    end
+    if canPass ~= true then
+        self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        return
+    end
+
+    local cost = edgeCost(fromNode, toNode, kind, config)
+    if not isFiniteNumber(cost) or cost < 0 then
+        self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        return
+    end
+
+    local edge = {
+        to = toNode.id,
+        cost = cost,
+        kind = kind,
+        metadata = metadata,
+        climbable = climbable,
+    }
+    local outgoing = self.graph.edges[fromNode.id]
+    outgoing[#outgoing + 1] = edge
+    self.stats.acceptedTransitions = self.stats.acceptedTransitions + 1
+end
+
+function Fix42A:_connectOneNode()
+    local nodeId = self.nodeOrder[self.edgeNodeIndex]
+    if not nodeId then
+        self.phase = "COMPLETE"
+        self.done = true
+        self.graph.metadata.stats = copyTable(self.stats)
+        return
+    end
+
+    local fromNode = self.nodes[nodeId]
+    if not self.candidateList then
+        self.candidateList = self:_getNeighborNodeIds(fromNode)
+        self.candidateIndex = 1
+    end
+
+    local toId = self.candidateList[self.candidateIndex]
+    if not toId then
+        self.edgeNodeIndex = self.edgeNodeIndex + 1
+        self.candidateList = nil
+        return
+    end
+
+    self.candidateIndex = self.candidateIndex + 1
+    if self.candidateIndex > self.config.maxCandidateNodesPerNode + 1 then
+        self.edgeNodeIndex = self.edgeNodeIndex + 1
+        self.candidateList = nil
+        return
+    end
+
+    local toNode = self.nodes[toId]
+    if toNode then
+        self:_tryTransition(fromNode, toNode)
+    end
+end
+
+function Fix42A:step(maxWork)
+    if self.done then return self:getStatus() end
+    if not isFiniteNumber(maxWork) or maxWork < 1 then maxWork = 1 end
+    maxWork = math.floor(maxWork)
+
+    local work = 0
+    while work < maxWork and not self.done do
+        if self.phase == "SAMPLE" then
+            self:_sampleCell()
+        elseif self.phase == "CONNECT" then
+            self:_connectOneNode()
+        else
+            self:_fail("Unknown builder phase: " .. tostring(self.phase))
+        end
+        work = work + 1
+    end
+
+    local status = self:getStatus()
+    status.workUnits = work
+    return status
+end
+
+function Fix42A:getGraph()
+    if not self.done or self.failed then
+        return nil, "Graph is not complete"
+    end
+    return self.graph
+end
+
+function Fix42A.validateGraph(graph)
+    local errors = {}
+    if type(graph) ~= "table" or type(graph.nodes) ~= "table"
+       or type(graph.edges) ~= "table" then
+        return false, { "Graph must contain nodes and edges tables" }
+    end
+
+    local nodeId, node
+    for nodeId, node in pairs(graph.nodes) do
+        if not validPosition(node) then
+            errors[#errors + 1] = "Invalid position for node " .. tostring(nodeId)
+        end
+        if node.flowerTop == true or node.instanceName == "FlowerTop"
+           or node.name == "FlowerTop" then
+            errors[#errors + 1] = "FlowerTop was incorrectly accepted as node " .. tostring(nodeId)
+        end
+        if type(graph.edges[nodeId]) ~= "table" then
+            errors[#errors + 1] = "Missing outgoing edge list for node " .. tostring(nodeId)
+        end
+    end
+
+    local fromId, outgoing, index, edge
+    for fromId, outgoing in pairs(graph.edges) do
+        if type(graph.nodes[fromId]) ~= "table" then
+            errors[#errors + 1] = "Edges reference missing source node " .. tostring(fromId)
+        elseif type(outgoing) ~= "table" then
+            errors[#errors + 1] = "Outgoing edges must be a table for " .. tostring(fromId)
+        else
+            for index = 1, #outgoing do
+                edge = outgoing[index]
+                if type(edge) ~= "table" then
+                    errors[#errors + 1] = "Malformed edge from " .. tostring(fromId)
+                else
+                    if type(graph.nodes[edge.to]) ~= "table" then
+                        errors[#errors + 1] = "Edge from " .. tostring(fromId) .. " targets missing node"
+                    end
+                    if not isFiniteNumber(edge.cost) or edge.cost < 0 then
+                        errors[#errors + 1] = "Invalid edge cost from " .. tostring(fromId)
+                    end
+                    if not VALID_TRANSITIONS[edge.kind] then
+                        errors[#errors + 1] = "Invalid transition kind from " .. tostring(fromId)
+                    end
+                end
+            end
+        end
+    end
+
+    return #errors == 0, errors
+end
+
+GraphModule = Fix42A
+end
+local AdapterModule
+do
+--[[
+    SproutFinder Fix42-A: Bee Swarm World Adapter
+    Source style: Standard Lua 5.1-compatible syntax.
+    Runtime target: Roblox client environment (Delta).
+
+    This module adapts Roblox world queries to the plain-table contract used by
+    SproutFinder_Fix42A_NavigationGraph.lua. It does not use Luau-only syntax.
+
+    IMPORTANT LIMITS
+      * This is a generic terrain adapter, not a verified map-specific BSS map.
+      * It samples collidable BaseParts and recognizes TrussParts or parts with
+        the boolean Attribute "Climbable" as climbable.
+      * It does not assume arbitrary walls can be climbed.
+      * A route edge is an estimate until movement validation confirms it.
+      * FlowerTop parts are excluded from raycasts and overlap queries. A
+        DescendantAdded listener also tracks newly-created FlowerTop instances.
+]]
+
+local Adapter = {}
+Adapter.VERSION = "42-A.Adapter.1"
+
+local function isFinite(value)
+    return type(value) == "number"
+       and value == value
+       and value ~= math.huge
+       and value ~= -math.huge
+end
+
+local function vectorDistance(a, b)
+    local delta = b - a
+    return delta.Magnitude
+end
+
+local function contains(list, item)
+    local i
+    for i = 1, #list do
+        if list[i] == item then return true end
+    end
+    return false
+end
+
+local function isBasePart(instance)
+    return instance and instance:IsA("BasePart")
+end
+
+local function isFlowerTop(instance)
+    return isBasePart(instance) and instance.Name == "FlowerTop"
+end
+
+local function isClimbable(instance)
+    if not isBasePart(instance) then return false end
+    if instance:IsA("TrussPart") then return true end
+    local ok, attribute = pcall(function()
+        return instance:GetAttribute("Climbable")
+    end)
+    return ok and attribute == true
+end
+
+local function makeRaycastParams(exclusions)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions
+    params.IgnoreWater = true
+    return params
+end
+
+local function makeOverlapParams(exclusions)
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions
+    params.MaxParts = 100
+    return params
+end
+
+function Adapter.new(options)
+    options = options or {}
+    local workspaceRef = options.workspace or workspace
+    local character = options.character
+
+    local self = {
+        workspace = workspaceRef,
+        character = character,
+        flowerTopParts = {},
+        flowerTopSet = {},
+        connections = {},
+        closed = false,
+        settings = {
+            minY = options.minY or -20,
+            maxY = options.maxY or 300,
+            verticalRayStep = options.verticalRayStep or 18,
+            maxRayLayers = options.maxRayLayers or 12,
+            bodyWidth = options.bodyWidth or 3.5,
+            bodyHeight = options.bodyHeight or 5.5,
+            clearanceStep = options.clearanceStep or 3,
+            climbSearchWidth = options.climbSearchWidth or 5,
+            climbSearchHeight = options.climbSearchHeight or 8,
+            groundProbeDepth = options.groundProbeDepth or 5,
+        },
+    }
+
+    function self:_addFlowerTop(instance)
+        if isFlowerTop(instance) and not self.flowerTopSet[instance] then
+            self.flowerTopSet[instance] = true
+            self.flowerTopParts[#self.flowerTopParts + 1] = instance
+        end
+    end
+
+    function self:_refreshCharacter(newCharacter)
+        if newCharacter ~= nil then self.character = newCharacter end
+    end
+
+    function self:_exclusions(extra)
+        local result = {}
+        local i, instance
+        for i = 1, #self.flowerTopParts do
+            instance = self.flowerTopParts[i]
+            if instance and instance.Parent then
+                result[#result + 1] = instance
+            end
+        end
+        if self.character and self.character.Parent then
+            result[#result + 1] = self.character
+        end
+        if type(extra) == "table" then
+            for i = 1, #extra do
+                instance = extra[i]
+                if instance and not contains(result, instance) then
+                    result[#result + 1] = instance
+                end
+            end
+        end
+        return result
+    end
+
+    function self:_raycast(origin, direction, extraExclusions)
+        local exclusions = self:_exclusions(extraExclusions)
+        local attempts = 0
+        while attempts < 20 do
+            attempts = attempts + 1
+            local result = self.workspace:Raycast(
+                origin,
+                direction,
+                makeRaycastParams(exclusions)
+            )
+            if not result then return nil end
+            if isFlowerTop(result.Instance) then
+                self:_addFlowerTop(result.Instance)
+                exclusions[#exclusions + 1] = result.Instance
+            else
+                return result
+            end
+        end
+        return nil
+    end
+
+    function self:sampleSurfaces(x, z, config)
+        if not isFinite(x) or not isFinite(z) then return {} end
+        local topY = math.min(self.settings.maxY, config.maxY or self.settings.maxY)
+        local bottomY = math.max(self.settings.minY, config.minY or self.settings.minY)
+        if topY <= bottomY then return {} end
+
+        local found = {}
+        local excluded = {}
+        local origin = Vector3.new(x, topY, z)
+        local direction = Vector3.new(0, -(topY - bottomY), 0)
+        local layer
+
+        for layer = 1, self.settings.maxRayLayers do
+            local result = self:_raycast(origin, direction, excluded)
+            if not result then break end
+
+            local part = result.Instance
+            if isFlowerTop(part) then
+                self:_addFlowerTop(part)
+                excluded[#excluded + 1] = part
+            else
+                excluded[#excluded + 1] = part
+                if isBasePart(part) and part.CanCollide
+                   and result.Normal.Y >= (config.minNormalY or 0.70) then
+                    local position = result.Position
+                    found[#found + 1] = {
+                        x = position.X,
+                        y = position.Y,
+                        z = position.Z,
+                        nx = result.Normal.X,
+                        ny = result.Normal.Y,
+                        nz = result.Normal.Z,
+                        clear = true,
+                        flowerTop = false,
+                        instanceName = part.Name,
+                        name = part.Name,
+                        surfaceKey = part:GetFullName(),
+                        metadata = { part = part, material = tostring(part.Material) },
+                    }
+                end
+            end
+
+            if #found >= (config.maxSurfacesPerCell or 8) then break end
+            local hitY = result.Position.Y
+            origin = Vector3.new(x, hitY - 0.05, z)
+            direction = Vector3.new(0, -(hitY - bottomY), 0)
+            if direction.Y >= 0 then break end
+        end
+        return found
+    end
+
+    function self:_segmentClear(fromPosition, toPosition, kind)
+        local delta = toPosition - fromPosition
+        local horizontal = Vector3.new(delta.X, 0, delta.Z)
+        local horizontalLength = horizontal.Magnitude
+        local step = self.settings.clearanceStep
+        local sampleCount = math.max(1, math.ceil(math.max(horizontalLength, math.abs(delta.Y)) / step))
+        local width = self.settings.bodyWidth
+        local height = self.settings.bodyHeight
+        local offsets = {
+            Vector3.new(0, height * 0.25, 0),
+            Vector3.new(0, height * 0.65, 0),
+            Vector3.new(0, height * 0.95, 0),
+            Vector3.new(width * 0.42, height * 0.55, 0),
+            Vector3.new(-width * 0.42, height * 0.55, 0),
+            Vector3.new(0, height * 0.55, width * 0.42),
+            Vector3.new(0, height * 0.55, -width * 0.42),
+        }
+        local i, j
+        local previousPoint = nil
+        for i = 0, sampleCount do
+            local alpha = i / sampleCount
+            local point = fromPosition:Lerp(toPosition, alpha)
+            if kind == "JUMP" then
+                local arcHeight = math.max(2, horizontalLength * 0.18, math.abs(delta.Y) * 0.35)
+                point = point + Vector3.new(0, 4 * arcHeight * alpha * (1 - alpha), 0)
+            end
+
+            for j = 1, #offsets do
+                local offset = offsets[j]
+                if previousPoint then
+                    local rayStart = previousPoint + offset
+                    local rayEnd = point + offset
+                    local rayDirection = rayEnd - rayStart
+                    if rayDirection.Magnitude > 0 then
+                        local obstruction = self:_raycast(rayStart, rayDirection, nil)
+                        if obstruction and obstruction.Instance.CanCollide then
+                            return false, { reason = "RAYCAST_BLOCKED", part = obstruction.Instance }
+                        end
+                    end
+                end
+            end
+
+            local boxCenter = point + Vector3.new(0, height * 0.55, 0)
+            local parts = self.workspace:GetPartBoundsInBox(
+                CFrame.new(boxCenter),
+                Vector3.new(width, height, width),
+                makeOverlapParams(self:_exclusions())
+            )
+            local partIndex, part
+            for partIndex = 1, #parts do
+                part = parts[partIndex]
+                if isFlowerTop(part) then
+                    self:_addFlowerTop(part)
+                elseif part.CanCollide then
+                    return false, { reason = "COLLISION", part = part }
+                end
+            end
+        end
+        return true
+    end
+
+    function self:canTraverse(fromSurface, toSurface, transitionKind, config)
+        if not fromSurface or not toSurface then return false end
+        if fromSurface.flowerTop == true or toSurface.flowerTop == true then return false end
+        if fromSurface.instanceName == "FlowerTop" or toSurface.instanceName == "FlowerTop" then
+            return false
+        end
+
+        local fromPosition = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local toPosition = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local horizontalDistance = Vector3.new(
+            toPosition.X - fromPosition.X, 0, toPosition.Z - fromPosition.Z
+        ).Magnitude
+        local verticalDelta = toPosition.Y - fromPosition.Y
+
+        if transitionKind == "WALK" or transitionKind == "SLOPE" then
+            if math.abs(verticalDelta) > (config.maxWalkStep or 3.5) then return false end
+            local clear = self:_segmentClear(fromPosition, toPosition, transitionKind)
+            return clear == true, { horizontalDistance = horizontalDistance }
+        elseif transitionKind == "JUMP" then
+            if verticalDelta <= 0 then return false end
+            if verticalDelta > (config.maxJumpRise or 12) then return false end
+            local clear = self:_segmentClear(fromPosition, toPosition, "JUMP")
+            return clear == true, { horizontalDistance = horizontalDistance, rise = verticalDelta }
+        elseif transitionKind == "FALL" then
+            if verticalDelta >= 0 then return false end
+            if math.abs(verticalDelta) > (config.maxFallDrop or 28) then return false end
+            local clear = self:_segmentClear(fromPosition, toPosition, "FALL")
+            if not clear then return false end
+            local groundOrigin = toPosition + Vector3.new(0, self.settings.groundProbeDepth, 0)
+            local ground = self:_raycast(
+                groundOrigin,
+                Vector3.new(0, -(self.settings.groundProbeDepth + 1), 0),
+                nil
+            )
+            if not ground or ground.Normal.Y < (config.minNormalY or 0.70) then
+                return false
+            end
+            return true, { drop = math.abs(verticalDelta), landingPart = ground.Instance }
+        elseif transitionKind == "CLIMB" then
+            return self:hasClimbableLink(fromSurface, toSurface, config)
+        end
+        return false
+    end
+
+    function self:hasClimbableLink(fromSurface, toSurface, config)
+        if not fromSurface or not toSurface then return false end
+        local a = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local b = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local center = (a + b) * 0.5 + Vector3.new(0, self.settings.bodyHeight * 0.5, 0)
+        local size = Vector3.new(
+            self.settings.climbSearchWidth,
+            math.max(self.settings.climbSearchHeight, math.abs(b.Y - a.Y)),
+            self.settings.climbSearchWidth
+        )
+        local parts = self.workspace:GetPartBoundsInBox(
+            CFrame.new(center), size, makeOverlapParams(self:_exclusions())
+        )
+        local i, part
+        for i = 1, #parts do
+            part = parts[i]
+            if isFlowerTop(part) then
+                self:_addFlowerTop(part)
+            elseif isClimbable(part) then
+                return true, { climbablePart = part }
+            end
+        end
+        return false
+    end
+
+    function self:getDiagnostics()
+        local live = 0
+        local i, part
+        for i = 1, #self.flowerTopParts do
+            part = self.flowerTopParts[i]
+            if part and part.Parent then live = live + 1 end
+        end
+        return {
+            adapterVersion = Adapter.VERSION,
+            flowerTopTracked = live,
+            characterAttached = self.character ~= nil,
+            settings = self.settings,
+        }
+    end
+
+    function self:destroy()
+        if self.closed then return end
+        self.closed = true
+        local i, connection
+        for i = 1, #self.connections do
+            connection = self.connections[i]
+            pcall(function() connection:Disconnect() end)
+        end
+        self.connections = {}
+    end
+
+    local descendants = workspaceRef:GetDescendants()
+    local i, instance
+    for i = 1, #descendants do
+        instance = descendants[i]
+        self:_addFlowerTop(instance)
+    end
+
+    local addedConnection = workspaceRef.DescendantAdded:Connect(function(instanceAdded)
+        self:_addFlowerTop(instanceAdded)
+    end)
+    self.connections[#self.connections + 1] = addedConnection
+
+    return self
+end
+
+AdapterModule = Adapter
+end
+local HarnessModule
+do
+--[[
+    SproutFinder Fix42-A In-Game Test Harness
+    Standard Lua 5.1-compatible syntax; Roblox APIs are used at runtime.
+
+      local result = Harness.run(Graph, Adapter, { radius = 48 })
+
+    The harness incrementally scans around the local character, validates the
+    graph, and optionally draws a limited sample of nodes and transitions.
+]]
+
+local Harness = {}
+Harness.VERSION = "42-A.Test.1"
+
+local function finite(value)
+    return type(value) == "number"
+       and value == value
+       and value ~= math.huge
+       and value ~= -math.huge
+end
+
+local function makeFolder(parent, name)
+    local old = parent:FindFirstChild(name)
+    if old then old:Destroy() end
+    local folder = Instance.new("Folder")
+    folder.Name = name
+    folder.Parent = parent
+    return folder
+end
+
+local function makeMarker(parent, position, color, size)
+    local part = Instance.new("Part")
+    part.Name = "Fix42A_Node"
+    part.Shape = Enum.PartType.Ball
+    part.Size = Vector3.new(size, size, size)
+    part.Position = position
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanTouch = false
+    part.CanQuery = false
+    part.Material = Enum.Material.Neon
+    part.Color = color
+    part.Parent = parent
+    return part
+end
+
+local function makeLink(parent, fromPosition, toPosition, color, thickness)
+    local delta = toPosition - fromPosition
+    local length = delta.Magnitude
+    if length <= 0.05 then return nil end
+    local part = Instance.new("Part")
+    part.Name = "Fix42A_Edge"
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanTouch = false
+    part.CanQuery = false
+    part.Material = Enum.Material.Neon
+    part.Color = color
+    part.Size = Vector3.new(thickness, thickness, length)
+    part.CFrame = CFrame.lookAt((fromPosition + toPosition) * 0.5, toPosition)
+    part.Parent = parent
+    return part
+end
+
+local EDGE_COLORS = {
+    WALK = Color3.fromRGB(80, 220, 120),
+    SLOPE = Color3.fromRGB(80, 170, 255),
+    JUMP = Color3.fromRGB(255, 210, 70),
+    CLIMB = Color3.fromRGB(210, 100, 255),
+    FALL = Color3.fromRGB(255, 130, 70),
+}
+
+function Harness.run(GraphModule, AdapterModule, options)
+    options = options or {}
+    if type(GraphModule) ~= "table" or type(AdapterModule) ~= "table" then
+        return nil, "Graph and Adapter modules are required"
+    end
+
+    local players = game:GetService("Players")
+    local player = players.LocalPlayer
+    if not player then return nil, "LocalPlayer is unavailable" end
+    local character = player.Character
+    if not character then return nil, "Character is unavailable" end
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil, "HumanoidRootPart is unavailable" end
+
+    local radius = options.radius or 48
+    local cellSize = options.cellSize or 8
+    local center = options.center or root.Position
+    local graphConfig = {
+        minX = center.X - radius,
+        maxX = center.X + radius,
+        minZ = center.Z - radius,
+        maxZ = center.Z + radius,
+        minY = options.minY or (center.Y - 100),
+        maxY = options.maxY or (center.Y + 100),
+        cellSize = cellSize,
+        maxSurfacesPerCell = options.maxSurfacesPerCell or 6,
+        minNormalY = options.minNormalY or 0.70,
+        maxSlopeDegrees = options.maxSlopeDegrees or 45,
+        slopeTransitionDegrees = options.slopeTransitionDegrees or 8,
+        maxWalkStep = options.maxWalkStep or 3.5,
+        maxJumpRise = options.maxJumpRise or 12,
+        maxJumpHorizontal = options.maxJumpHorizontal or 12,
+        maxFallDrop = options.maxFallDrop or 28,
+        maxFallHorizontal = options.maxFallHorizontal or 12,
+        maxNeighborHorizontal = options.maxNeighborHorizontal or 12,
+        maxVerticalDifference = options.maxVerticalDifference or 32,
+        maxCandidateNodesPerNode = options.maxCandidateNodesPerNode or 64,
+    }
+
+    local world = AdapterModule.new({
+        character = character,
+        minY = graphConfig.minY,
+        maxY = graphConfig.maxY,
+        maxRayLayers = options.maxRayLayers or 10,
+        bodyWidth = options.bodyWidth or 3.5,
+        bodyHeight = options.bodyHeight or 5.5,
+        clearanceStep = options.clearanceStep or 3,
+    })
+
+    local builder, builderError = GraphModule.new(graphConfig, world)
+    if not builder then
+        world:destroy()
+        return nil, builderError
+    end
+
+    local workBudget = options.workBudget or 8
+    local progressCallback = options.onProgress
+    while not builder:isDone() do
+        local status = builder:step(workBudget)
+        if type(progressCallback) == "function" then
+            pcall(progressCallback, status)
+        end
+        if not status.done then
+            if type(options.yieldFunction) == "function" then
+                options.yieldFunction()
+            else
+                wait()
+            end
+        end
+    end
+
+    local status = builder:getStatus()
+    if status.failed then
+        world:destroy()
+        return nil, status.error
+    end
+
+    local graph, graphError = builder:getGraph()
+    if not graph then
+        world:destroy()
+        return nil, graphError
+    end
+
+    local valid, validationErrors = GraphModule.validateGraph(graph)
+    local diagnostics = world:getDiagnostics()
+    local result = {
+        graph = graph,
+        status = status,
+        valid = valid,
+        validationErrors = validationErrors,
+        adapterDiagnostics = diagnostics,
+        origin = center,
+    }
+
+    if options.visualize ~= false then
+        local folder = makeFolder(workspace, options.folderName or "SproutFinder_Fix42A_Debug")
+        local maxNodes = options.maxVisualNodes or 350
+        local maxEdges = options.maxVisualEdges or 500
+        local nodeCount = 0
+        local edgeCount = 0
+        local nodeId, node
+        for nodeId, node in pairs(graph.nodes) do
+            if nodeCount >= maxNodes then break end
+            makeMarker(folder, Vector3.new(node.x, node.y, node.z), Color3.fromRGB(70, 220, 130), 0.65)
+            nodeCount = nodeCount + 1
+        end
+
+        local fromId, edges, i, edge, target
+        for fromId, edges in pairs(graph.edges) do
+            if edgeCount >= maxEdges then break end
+            local source = graph.nodes[fromId]
+            for i = 1, #edges do
+                if edgeCount >= maxEdges then break end
+                edge = edges[i]
+                target = graph.nodes[edge.to]
+                if source and target then
+                    makeLink(
+                        folder,
+                        Vector3.new(source.x, source.y, source.z),
+                        Vector3.new(target.x, target.y, target.z),
+                        EDGE_COLORS[edge.kind] or Color3.new(1, 1, 1),
+                        0.12
+                    )
+                    edgeCount = edgeCount + 1
+                end
+            end
+        end
+        result.visualization = {
+            folder = folder,
+            nodesDrawn = nodeCount,
+            edgesDrawn = edgeCount,
+        }
+    end
+
+    if type(options.onComplete) == "function" then
+        pcall(options.onComplete, result)
+    end
+
+    if options.keepAdapter ~= true then world:destroy() end
+    return result
+end
+
+function Harness.clearVisualization(name)
+    local folder = workspace:FindFirstChild(name or "SproutFinder_Fix42A_Debug")
+    if folder then folder:Destroy() return true end
+    return false
+end
+
+HarnessModule = Harness
+end
+
+-- Start a conservative local terrain scan around the current character.
+-- This only builds and visualizes the graph; it does not move the character.
+local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
+    radius = 32,
+    cellSize = 8,
+    workBudget = 6,
+    maxRayLayers = 8,
+    maxVisualNodes = 250,
+    maxVisualEdges = 350,
+    visualize = true,
+    onProgress = function(status)
+        if status.sampledCells > 0 and status.sampledCells % 20 == 0 then
+            print("[Fix42-A] phase=" .. tostring(status.phase)
+                .. " cells=" .. tostring(status.sampledCells)
+                .. " nodes=" .. tostring(status.acceptedSurfaces)
+                .. " edges=" .. tostring(status.acceptedTransitions))
+        end
+    end,
+    onComplete = function(report)
+        print("[Fix42-A] COMPLETE")
+        print("[Fix42-A] valid=" .. tostring(report.valid))
+        print("[Fix42-A] nodes=" .. tostring(report.status.nodeCount))
+        print("[Fix42-A] transitions=" .. tostring(report.status.stats.acceptedTransitions))
+        print("[Fix42-A] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
+        print("[Fix42-A] visualization nodes=" .. tostring(report.visualization.nodesDrawn))
+        print("[Fix42-A] visualization edges=" .. tostring(report.visualization.edgesDrawn))
+        if not report.valid then
+            local i
+            for i = 1, #report.validationErrors do
+                warn("[Fix42-A] graph validation: " .. tostring(report.validationErrors[i]))
+            end
+        end
+    end,
+})
+
+if not result then
+    warn("[Fix42-A] FAILED: " .. tostring(runError))
+else
+    print("[Fix42-A] Graph build finished. Character was not moved.")
+end
