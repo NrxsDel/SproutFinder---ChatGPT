@@ -3,7 +3,7 @@ SPROUTFINDER FIX42-C v6 COMPLETE SINGLE-FILE BUILD
 Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
 No external modules or require() calls are needed.
 Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-Fix42-C v10 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
+Fix42-C v11 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
 ]]
 local GraphModule
 do
@@ -70,6 +70,7 @@ local DEFAULTS = {
     maxFallHorizontal = 12,
     maxNeighborHorizontal = 12,
     maxVerticalDifference = 32,
+    maxClimbVerticalDifference = 64,
     walkCostMultiplier = 1.0,
     slopeCostMultiplier = 1.15,
     jumpCostMultiplier = 1.35,
@@ -203,7 +204,7 @@ function Fix42A.validateConfig(config)
     local errors = {}
     local numericPositive = {
         "cellSize", "maxSurfacesPerCell", "maxNeighborHorizontal",
-        "maxVerticalDifference", "maxCandidateNodesPerNode"
+        "maxVerticalDifference", "maxClimbVerticalDifference", "maxCandidateNodesPerNode"
     }
     local i, key
     for i = 1, #numericPositive do
@@ -281,6 +282,10 @@ function Fix42A.new(userConfig, world)
             acceptedTransitionsByKind = {},
             rejectedTransitionsByReason = {},
             rejectedTransitionsByPart = {},
+            climbChecks = 0,
+            climbLinksFound = 0,
+            climbDetectionErrors = 0,
+            climbCandidatesRejectedByRange = 0,
         },
         graph = {
             nodes = {},
@@ -416,44 +421,56 @@ function Fix42A:_tryTransition(fromNode, toNode)
     local vertical = toNode.y - fromNode.y
     local absoluteVertical = math.abs(vertical)
 
-    if horizontal > config.maxNeighborHorizontal
-       or absoluteVertical > config.maxVerticalDifference then
+    if horizontal > config.maxNeighborHorizontal then
         return
     end
 
     local kind = nil
     local climbable = false
     local slope = math.max(slopeDegrees(fromNode), slopeDegrees(toNode))
-
-    if absoluteVertical <= config.maxWalkStep then
-        if slope >= config.slopeTransitionDegrees then
-            kind = "SLOPE"
-        else
-            kind = "WALK"
-        end
-    elseif vertical > 0 then
-        if vertical <= config.maxJumpRise and horizontal <= config.maxJumpHorizontal then
-            kind = "JUMP"
-        end
-    else
-        if absoluteVertical <= config.maxFallDrop and horizontal <= config.maxFallHorizontal then
-            kind = "FALL"
-        end
-    end
-
+    local normalRange = absoluteVertical <= config.maxVerticalDifference
+    local climbRange = absoluteVertical <= (config.maxClimbVerticalDifference or 64)
     local hasClimb = false
-    if kind ~= "WALK" and kind ~= "SLOPE" then
+
+    -- Check for a real climbable connection before assigning JUMP/FALL.
+    -- This also permits tall ladder links beyond the ordinary jump/fall height.
+    if absoluteVertical > config.maxWalkStep and climbRange then
+        self.stats.climbChecks = self.stats.climbChecks + 1
         local climbOk, climbResult = callAdapter(self.world, "hasClimbableLink", fromNode, toNode, config)
         if not climbOk then
             self.stats.adapterErrors = self.stats.adapterErrors + 1
+            self.stats.climbDetectionErrors = self.stats.climbDetectionErrors + 1
             return
         end
         hasClimb = climbResult == true
+        if hasClimb then
+            self.stats.climbLinksFound = self.stats.climbLinksFound + 1
+            kind = "CLIMB"
+            climbable = true
+        end
+    elseif absoluteVertical > (config.maxClimbVerticalDifference or 64) then
+        self.stats.climbCandidatesRejectedByRange = self.stats.climbCandidatesRejectedByRange + 1
     end
-    if hasClimb then
-        kind = "CLIMB"
-        climbable = true
+
+    if not kind and normalRange then
+        if absoluteVertical <= config.maxWalkStep then
+            if slope >= config.slopeTransitionDegrees then
+                kind = "SLOPE"
+            else
+                kind = "WALK"
+            end
+        elseif vertical > 0 then
+            if vertical <= config.maxJumpRise and horizontal <= config.maxJumpHorizontal then
+                kind = "JUMP"
+            end
+        else
+            if absoluteVertical <= config.maxFallDrop and horizontal <= config.maxFallHorizontal then
+                kind = "FALL"
+            end
+        end
     end
+
+    if not kind or not VALID_TRANSITIONS[kind] then return end
 
     if not kind or not VALID_TRANSITIONS[kind] then return end
     self.stats.candidateTransitions = self.stats.candidateTransitions + 1
@@ -669,13 +686,34 @@ local function isFlowerTop(instance)
     return isBasePart(instance) and instance.Name == "FlowerTop"
 end
 
+local function hasLadderSurface(instance)
+    if not isBasePart(instance) then return false end
+    local surfaceNames = { "FrontSurface", "BackSurface", "LeftSurface", "RightSurface" }
+    local i, propertyName
+    for i = 1, #surfaceNames do
+        propertyName = surfaceNames[i]
+        local ok, value = pcall(function()
+            return instance[propertyName]
+        end)
+        local enumOk, ladderSurface = pcall(function()
+            return Enum.SurfaceType.Ladder
+        end)
+        if ok and enumOk and ladderSurface ~= nil and value == ladderSurface then
+            return true
+        end
+    end
+    return false
+end
+
 local function isClimbable(instance)
     if not isBasePart(instance) then return false end
-    if instance:IsA("TrussPart") then return true end
+    if instance:IsA("TrussPart") then return true, "TrussPart" end
+    if hasLadderSurface(instance) then return true, "LadderSurface" end
     local ok, attribute = pcall(function()
         return instance:GetAttribute("Climbable")
     end)
-    return ok and attribute == true
+    if ok and attribute == true then return true, "ClimbableAttribute" end
+    return false, nil
 end
 
 -- Return the nearest ancestor model that represents a character or humanoid NPC.
@@ -1072,8 +1110,10 @@ function Adapter.new(options)
             math.max(self.settings.climbSearchHeight, math.abs(b.Y - a.Y)),
             self.settings.climbSearchWidth
         )
+        local climbParams = makeOverlapParams(self:_exclusions())
+        climbParams.MaxParts = 0
         local parts = self.workspace:GetPartBoundsInBox(
-            CFrame.new(center), size, makeOverlapParams(self:_exclusions())
+            CFrame.new(center), size, climbParams
         )
         local i, part
         for i = 1, #parts do
@@ -1087,7 +1127,61 @@ function Adapter.new(options)
         return false
     end
 
-    function self:getDiagnostics()
+    function self:getClimbableDiagnostics(centerPosition, radius)
+        local center = centerPosition or Vector3.new(0, 0, 0)
+        local half = math.max(8, tonumber(radius) or 32)
+        local params = makeOverlapParams(self:_exclusions())
+        params.MaxParts = 0
+        local ok, parts = pcall(function()
+            return self.workspace:GetPartBoundsInBox(
+                CFrame.new(center), Vector3.new(half * 2, half * 2, half * 2), params
+            )
+        end)
+        local result = {
+            scanOk = ok,
+            scannedParts = 0,
+            climbableCount = 0,
+            trussParts = 0,
+            ladderSurfaces = 0,
+            climbableAttributes = 0,
+            ladderNamedParts = 0,
+            examples = {},
+            error = ok and nil or tostring(parts),
+        }
+        if not ok or type(parts) ~= "table" then return result end
+        local i, part, climbable, reason, lowerName
+        for i = 1, #parts do
+            part = parts[i]
+            if isBasePart(part) and not isFlowerTop(part) then
+                result.scannedParts = result.scannedParts + 1
+                climbable, reason = isClimbable(part)
+                lowerName = string.lower(tostring(part.Name))
+                if climbable then
+                    result.climbableCount = result.climbableCount + 1
+                    if reason == "TrussPart" then
+                        result.trussParts = result.trussParts + 1
+                    elseif reason == "LadderSurface" then
+                        result.ladderSurfaces = result.ladderSurfaces + 1
+                    elseif reason == "ClimbableAttribute" then
+                        result.climbableAttributes = result.climbableAttributes + 1
+                    end
+                elseif string.find(lowerName, "ladder", 1, true)
+                    or string.find(lowerName, "climb", 1, true) then
+                    result.ladderNamedParts = result.ladderNamedParts + 1
+                end
+                if (#result.examples < 12) and (climbable
+                    or string.find(lowerName, "ladder", 1, true)
+                    or string.find(lowerName, "climb", 1, true)) then
+                    result.examples[#result.examples + 1] = tostring(part.Name)
+                        .. "[" .. tostring(part.ClassName) .. "]"
+                        .. (climbable and "=" .. tostring(reason) or "=NAME_ONLY")
+                end
+            end
+        end
+        return result
+    end
+
+    function self:getDiagnostics(centerPosition, radius)
         local live = 0
         local i, part
         for i = 1, #self.flowerTopParts do
@@ -1098,6 +1192,7 @@ function Adapter.new(options)
             adapterVersion = Adapter.VERSION,
             flowerTopTracked = live,
             characterAttached = self.character ~= nil,
+            nearbyClimbables = self:getClimbableDiagnostics(centerPosition, radius),
             settings = self.settings,
         }
     end
@@ -1239,6 +1334,7 @@ function Harness.run(GraphModule, AdapterModule, options)
         maxFallHorizontal = options.maxFallHorizontal or 12,
         maxNeighborHorizontal = options.maxNeighborHorizontal or 12,
         maxVerticalDifference = options.maxVerticalDifference or 32,
+        maxClimbVerticalDifference = options.maxClimbVerticalDifference or 64,
         maxCandidateNodesPerNode = options.maxCandidateNodesPerNode or 64,
     }
 
@@ -1287,7 +1383,7 @@ function Harness.run(GraphModule, AdapterModule, options)
     end
 
     local valid, validationErrors = GraphModule.validateGraph(graph)
-    local diagnostics = world:getDiagnostics()
+    local diagnostics = world:getDiagnostics(center, radius)
     local result = {
         graph = graph,
         graphConfig = graphConfig,
@@ -2333,7 +2429,7 @@ end
 
 -- Persistent, visible in-game build identifier. This is intentionally present
 -- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v10"
+local FIX42C_BUILD_VERSION = "Fix42-C v11"
 local function createVersionLabel(player)
     local ok, err = pcall(function()
         local playerGui = player:WaitForChild("PlayerGui", 10)
@@ -2428,6 +2524,22 @@ rerunScript = function()
                             print("[Fix42-C] transitionAccepted " .. tostring(kind) .. "=" .. tostring(count))
                         end
                         print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
+                        print("[Fix42-C] climbChecks=" .. tostring(report.status.stats.climbChecks or 0))
+                        print("[Fix42-C] climbLinksFound=" .. tostring(report.status.stats.climbLinksFound or 0))
+                        print("[Fix42-C] climbDetectionErrors=" .. tostring(report.status.stats.climbDetectionErrors or 0))
+                        print("[Fix42-C] climbCandidatesRejectedByRange=" .. tostring(report.status.stats.climbCandidatesRejectedByRange or 0))
+                        local climbScan = report.adapterDiagnostics.nearbyClimbables or {}
+                        print("[Fix42-C] climbScanOk=" .. tostring(climbScan.scanOk))
+                        print("[Fix42-C] climbScanParts=" .. tostring(climbScan.scannedParts or 0))
+                        print("[Fix42-C] nearbyClimbables=" .. tostring(climbScan.climbableCount or 0))
+                        print("[Fix42-C] nearbyTrussParts=" .. tostring(climbScan.trussParts or 0))
+                        print("[Fix42-C] nearbyLadderSurfaces=" .. tostring(climbScan.ladderSurfaces or 0))
+                        print("[Fix42-C] nearbyClimbableAttributes=" .. tostring(climbScan.climbableAttributes or 0))
+                        print("[Fix42-C] nearbyLadderNamedParts=" .. tostring(climbScan.ladderNamedParts or 0))
+                        local climbExamples = climbScan.examples or {}
+                        for i = 1, #climbExamples do
+                            print("[Fix42-C] climbObject " .. tostring(climbExamples[i]))
+                        end
                     end
                 })
             
