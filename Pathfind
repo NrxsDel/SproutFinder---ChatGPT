@@ -1,9 +1,9 @@
 --[[
-SPROUTFINDER FIX42-B COMPLETE SINGLE-FILE BUILD
-Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + in-game test harness.
+SPROUTFINDER FIX42-C COMPLETE SINGLE-FILE BUILD
+Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
 No external modules or require() calls are needed.
 Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-This build plans and visualizes a route; it does not move the character.
+This build plans and visualizes a route; it executes and verifies movement transitions.
 ]]
 local GraphModule
 do
@@ -1131,6 +1131,8 @@ function Harness.run(GraphModule, AdapterModule, options)
     local diagnostics = world:getDiagnostics()
     local result = {
         graph = graph,
+        graphConfig = graphConfig,
+        world = world,
         status = status,
         valid = valid,
         validationErrors = validationErrors,
@@ -1196,9 +1198,9 @@ HarnessModule = Harness
 end
 
 --[[
-SPROUTFINDER FIX42-B COMPLETE SINGLE-FILE BUILD
-Fix42-A 3D graph + Bee Swarm adapter + graph builder + custom A* planner + test harness.
-No external modules or require() calls. No PathfindingService. No character movement.
+SPROUTFINDER FIX42-C COMPLETE SINGLE-FILE BUILD
+Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
+No external modules or require() calls. No PathfindingService. Movement is executed only after graph and route validation.
 Source uses standard Lua syntax; Roblox APIs are supplied by the Roblox client runtime.
 ]]
 
@@ -1560,13 +1562,281 @@ local function drawRoute(graph, route, folderName)
     return folder
 end
 
--- Build Fix42-A graph, then test A* from the nearest graph node to the
--- farthest node in that start node's directed reachable component.
+--[[
+FIX42-C MOVEMENT CONTROLLER
+Executes a validated A* route through Roblox Humanoid movement.
+It does not use PathfindingService. Every transition is monitored and can abort.
+]]
+local MovementController = {}
+MovementController.__index = MovementController
+
+local function movementDistance(a, b)
+    return (a - b).Magnitude
+end
+
+local function surfaceToVector(surface)
+    return Vector3.new(surface.x, surface.y, surface.z)
+end
+
+function MovementController.new(player, graph, route, world, graphConfig, options)
+    options = options or {}
+    return setmetatable({
+        player = player,
+        graph = graph,
+        route = route,
+        world = world,
+        graphConfig = graphConfig,
+        options = {
+            arrivalHorizontal = options.arrivalHorizontal or 2.8,
+            arrivalVertical = options.arrivalVertical or 4.5,
+            progressEpsilon = options.progressEpsilon or 0.15,
+            stuckSeconds = options.stuckSeconds or 2.5,
+            maxEdgeSeconds = options.maxEdgeSeconds or 15,
+            maxTotalSeconds = options.maxTotalSeconds or 100,
+            countdownSeconds = options.countdownSeconds or 3,
+        },
+        stopped = false,
+        reason = nil,
+    }, MovementController)
+end
+
+function MovementController:stop(reason)
+    self.stopped = true
+    if self.stopConnection then
+        pcall(function() self.stopConnection:Disconnect() end)
+        self.stopConnection = nil
+    end
+    self.reason = reason or "Stopped"
+    local character = self.player and self.player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function() humanoid:MoveTo(character.HumanoidRootPart.Position) end)
+        pcall(function() humanoid:Move(Vector3.new(0, 0, 0), false) end)
+    end
+end
+
+function MovementController:_getLiveCharacter()
+    local character = self.player and self.player.Character
+    if not character then return nil, nil, nil, "CharacterUnavailable" end
+    if self.initialCharacter and character ~= self.initialCharacter then
+        return nil, nil, nil, "CharacterChanged"
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root then return nil, nil, nil, "CharacterPartsUnavailable" end
+    if humanoid.Health <= 0 then return nil, nil, nil, "CharacterDead" end
+    return character, humanoid, root, nil
+end
+
+function MovementController:_targetRootPosition(surface, humanoid, root)
+    local rootOffset = humanoid.HipHeight + root.Size.Y * 0.5
+    return surfaceToVector(surface) + Vector3.new(0, rootOffset, 0)
+end
+
+function MovementController:_isArrived(root, targetRoot)
+    local delta = root.Position - targetRoot
+    local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
+    return horizontal <= self.options.arrivalHorizontal
+        and math.abs(delta.Y) <= self.options.arrivalVertical,
+        horizontal, math.abs(delta.Y)
+end
+
+function MovementController:_executeEdge(edgeIndex, fromSurface, toSurface, edge, startedAt)
+    local character, humanoid, root, characterError = self:_getLiveCharacter()
+    if characterError then return false, characterError end
+    if self.player.Character ~= character then return false, "CharacterChanged" end
+
+    local allowed, metadata = self.world:canTraverse(
+        fromSurface, toSurface, edge.kind, self.graphConfig
+    )
+    if not allowed then
+        return false, "TransitionNoLongerValid:" .. tostring(metadata and metadata.reason or edge.kind)
+    end
+
+    local targetRoot = self:_targetRootPosition(toSurface, humanoid, root)
+    local targetPosition = surfaceToVector(toSurface)
+    local distance = movementDistance(root.Position, targetRoot)
+    local timeout = math.min(self.options.maxEdgeSeconds,
+        math.max(5, distance / math.max(humanoid.WalkSpeed, 8) + 4))
+    local started = os.clock()
+    local lastProgress = started
+    local bestDistance = distance
+    local sawAirborne = false
+    local sawClimbing = false
+
+    print("[Fix42-C] EDGE " .. tostring(edgeIndex) .. " " .. tostring(edge.kind)
+        .. " distance=" .. tostring(math.floor(distance * 100) / 100))
+
+    if edge.kind == "JUMP" then
+        humanoid.Jump = true
+        humanoid:MoveTo(targetRoot)
+    elseif edge.kind == "CLIMB" then
+        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Climbing) end)
+    else
+        humanoid:MoveTo(targetRoot)
+    end
+
+    while os.clock() - started < timeout do
+        game:GetService("RunService").Heartbeat:Wait()
+        character, humanoid, root, characterError = self:_getLiveCharacter()
+        if characterError then return false, characterError end
+        if self.player.Character ~= character then return false, "CharacterChanged" end
+        if self.stopped then return false, self.reason or "Stopped" end
+        if os.clock() - startedAt > self.options.maxTotalSeconds then
+            return false, "TotalMovementTimeout"
+        end
+
+        local state = humanoid:GetState()
+        if state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping then
+            sawAirborne = true
+        elseif state == Enum.HumanoidStateType.Climbing then
+            sawClimbing = true
+        end
+
+        if edge.kind == "CLIMB" then
+            pcall(function()
+                humanoid:Move(Vector3.new(0, 1, 0), false)
+            end)
+        end
+
+        local arrived, horizontal, vertical = self:_isArrived(root, targetRoot)
+        if arrived then
+            if edge.kind == "JUMP" and not sawAirborne then
+                return false, "JumpStateNotObserved"
+            end
+            if edge.kind == "JUMP" and state == Enum.HumanoidStateType.Freefall then
+                return false, "JumpLandingNotConfirmed"
+            end
+            if edge.kind == "CLIMB" and not sawClimbing then
+                return false, "ClimbStateNotObserved"
+            end
+            if edge.kind == "FALL" and targetPosition.Y >= fromSurface.y then
+                return false, "InvalidFallDirection"
+            end
+            if edge.kind == "FALL" and state == Enum.HumanoidStateType.Freefall then
+                return false, "FallLandingNotConfirmed"
+            end
+            return true, {
+                elapsed = os.clock() - started,
+                horizontalError = horizontal,
+                verticalError = vertical,
+                sawAirborne = sawAirborne,
+                sawClimbing = sawClimbing,
+            }
+        end
+
+        local currentDistance = movementDistance(root.Position, targetRoot)
+        if currentDistance + self.options.progressEpsilon < bestDistance then
+            bestDistance = currentDistance
+            lastProgress = os.clock()
+        end
+        if os.clock() - lastProgress > self.options.stuckSeconds then
+            return false, "NoMovementProgress"
+        end
+    end
+
+    return false, "EdgeTimeout"
+end
+
+function MovementController:run()
+    local character, humanoid, root, characterError = self:_getLiveCharacter()
+    if characterError then return false, characterError end
+    if type(self.route) ~= "table" or self.route.status ~= "Success"
+        or #self.route.nodeIds < 2 or #self.route.edges ~= #self.route.nodeIds - 1 then
+        return false, "InvalidRoute"
+    end
+
+    self.initialCharacter = character
+    local initialRootPosition = root.Position
+    local runStarted = os.clock()
+    print("[Fix42-C] MOVEMENT STARTING IN " .. tostring(self.options.countdownSeconds) .. " SECONDS")
+    local countdown = self.options.countdownSeconds
+    while countdown > 0 do
+        if self.stopped then return false, self.reason or "Stopped" end
+        wait(1)
+        countdown = countdown - 1
+    end
+
+    character, humanoid, root, characterError = self:_getLiveCharacter()
+    if characterError then return false, characterError end
+    if movementDistance(root.Position, initialRootPosition) > 4 then
+        return false, "PlayerMovedDuringCountdown"
+    end
+
+    -- Find the actual floor beneath the player, excluding FlowerTop through the adapter.
+    local floorHit = self.world:_raycast(root.Position, Vector3.new(0, -14, 0), nil)
+    if not floorHit or not floorHit.Instance.CanCollide or floorHit.Normal.Y < 0.70 then
+        return false, "PlayerGroundNotFound"
+    end
+    local playerSurface = {
+        x = floorHit.Position.X, y = floorHit.Position.Y, z = floorHit.Position.Z,
+        nx = floorHit.Normal.X, ny = floorHit.Normal.Y, nz = floorHit.Normal.Z,
+        clear = true, flowerTop = false, instanceName = floorHit.Instance.Name,
+    }
+    local firstSurface = self.graph.nodes[self.route.nodeIds[1]]
+    if not firstSurface then return false, "RouteStartNodeMissing" end
+
+    local approachAllowed = self.world:canTraverse(
+        playerSurface, firstSurface, "WALK", self.graphConfig
+    )
+    if not approachAllowed then
+        return false, "PlayerToRouteStartNotDirectlyTraversable"
+    end
+
+    -- Mobile-friendly emergency stop command: type !sfstop in chat.
+    pcall(function()
+        self.stopConnection = self.player.Chatted:Connect(function(message)
+            if string.lower(tostring(message)) == "!sfstop" then
+                self:stop("UserStopCommand")
+            end
+        end)
+    end)
+
+    local approachEdge = { kind = "WALK" }
+    local approachOk, approachResult = self:_executeEdge(
+        0, playerSurface, firstSurface, approachEdge, runStarted
+    )
+    if not approachOk then
+        self:stop(approachResult)
+        return false, "ApproachFailed:" .. tostring(approachResult)
+    end
+    print("[Fix42-C] ROUTE START REACHED")
+
+    local i
+    for i = 1, #self.route.edges do
+        local fromSurface = self.graph.nodes[self.route.nodeIds[i]]
+        local toSurface = self.graph.nodes[self.route.nodeIds[i + 1]]
+        local ok, result = self:_executeEdge(i, fromSurface, toSurface,
+            self.route.edges[i], runStarted)
+        if not ok then
+            self:stop(result)
+            return false, "Edge" .. tostring(i) .. "Failed:" .. tostring(result)
+        end
+        print("[Fix42-C] EDGE " .. tostring(i) .. " VERIFIED elapsed="
+            .. tostring(math.floor(result.elapsed * 100) / 100))
+    end
+
+    local finalCharacter, finalHumanoid, finalRoot, finalError = self:_getLiveCharacter()
+    if finalError then return false, finalError end
+    pcall(function() finalHumanoid:MoveTo(finalRoot.Position) end)
+    if self.stopConnection then
+        pcall(function() self.stopConnection:Disconnect() end)
+        self.stopConnection = nil
+    end
+    print("[Fix42-C] ROUTE COMPLETE; all transitions reached and verified")
+    return true, {
+        elapsed = os.clock() - runStarted,
+        routeNodes = #self.route.nodeIds,
+        routeEdges = #self.route.edges,
+    }
+end
+
+-- Build graph, calculate a route, then execute it with monitored Humanoid movement.
 local player = game:GetService("Players").LocalPlayer
 local character = player and player.Character
 local root = character and character:FindFirstChild("HumanoidRootPart")
 if not root then
-    warn("[Fix42-B] FAILED: LocalPlayer HumanoidRootPart unavailable")
+    warn("[Fix42-C] FAILED: LocalPlayer HumanoidRootPart unavailable")
 else
     local center = root.Position
     local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
@@ -1577,30 +1847,32 @@ else
         maxVisualNodes = 250,
         maxVisualEdges = 350,
         visualize = true,
-        folderName = "SproutFinder_Fix42B_Graph",
+        folderName = "SproutFinder_Fix42C_Graph",
+        keepAdapter = true,
         onComplete = function(report)
-            print("[Fix42-B] GRAPH COMPLETE")
-            print("[Fix42-B] graphValid=" .. tostring(report.valid))
-            print("[Fix42-B] nodes=" .. tostring(report.status.nodeCount))
-            print("[Fix42-B] transitions=" .. tostring(report.status.stats.acceptedTransitions))
-            print("[Fix42-B] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
+            print("[Fix42-C] GRAPH COMPLETE")
+            print("[Fix42-C] graphValid=" .. tostring(report.valid))
+            print("[Fix42-C] nodes=" .. tostring(report.status.nodeCount))
+            print("[Fix42-C] transitions=" .. tostring(report.status.stats.acceptedTransitions))
+            print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
         end
     })
 
     if not result then
-        warn("[Fix42-B] GRAPH BUILD FAILED: " .. tostring(runError))
+        warn("[Fix42-C] GRAPH BUILD FAILED: " .. tostring(runError))
     elseif not result.valid then
-        warn("[Fix42-B] A* NOT RUN: graph validation failed")
+        warn("[Fix42-C] MOVEMENT NOT STARTED: graph validation failed")
+        result.world:destroy()
     else
         local graph = result.graph
         local startPosition = { x = center.X, y = center.Y, z = center.Z }
         local nearestId, nearestDistance = nearestNode(graph, startPosition)
         local endpoints = selectReachableEndpoints(graph, startPosition, 16)
         if not endpoints then
-            warn("[Fix42-B] NO ROUTABLE COMPONENT: no multi-node directed component within 16 studs of the character")
-            print("[Fix42-B] nearestNode=" .. tostring(nearestId)
+            warn("[Fix42-C] NO ROUTABLE COMPONENT within 16 studs")
+            print("[Fix42-C] nearestNode=" .. tostring(nearestId)
                 .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
-            print("[Fix42-B] A* NOT RUN; character was not moved")
+            result.world:destroy()
         else
             local startId = endpoints.startId
             local goalId = endpoints.goalId
@@ -1608,17 +1880,16 @@ else
                 maxExpansions = 12000,
                 maxRouteNodes = 2048
             })
-            print("[Fix42-B] ASTAR STATUS=" .. tostring(route.status))
-            print("[Fix42-B] reason=" .. tostring(route.reason))
-            print("[Fix42-B] nearestNode=" .. tostring(nearestId)
-                .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
-            print("[Fix42-B] selectedStart=" .. tostring(startId)
+            print("[Fix42-C] ASTAR STATUS=" .. tostring(route.status))
+            print("[Fix42-C] reason=" .. tostring(route.reason))
+            print("[Fix42-C] selectedStart=" .. tostring(startId)
                 .. " goal=" .. tostring(goalId))
-            print("[Fix42-B] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
-            print("[Fix42-B] reachableNodes=" .. tostring(endpoints.count))
-            print("[Fix42-B] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
-            print("[Fix42-B] expanded=" .. tostring(route.expanded)
+            print("[Fix42-C] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
+            print("[Fix42-C] reachableNodes=" .. tostring(endpoints.count))
+            print("[Fix42-C] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
+            print("[Fix42-C] expanded=" .. tostring(route.expanded)
                 .. " discovered=" .. tostring(route.discovered))
+
             if route.status == "Success" then
                 local kinds = { WALK = 0, SLOPE = 0, JUMP = 0, CLIMB = 0, FALL = 0 }
                 local i
@@ -1626,29 +1897,51 @@ else
                     local kind = route.edges[i].kind
                     kinds[kind] = (kinds[kind] or 0) + 1
                 end
-                print("[Fix42-B] routeNodes=" .. tostring(#route.nodeIds)
-                    .. " routeEdges=" .. tostring(#route.edges))
-                print("[Fix42-B] routeCost=" .. tostring(route.cost))
-                print("[Fix42-B] transitions WALK=" .. tostring(kinds.WALK)
-                    .. " SLOPE=" .. tostring(kinds.SLOPE)
-                    .. " JUMP=" .. tostring(kinds.JUMP)
-                    .. " CLIMB=" .. tostring(kinds.CLIMB)
-                    .. " FALL=" .. tostring(kinds.FALL))
                 local routeValid = #route.positions == #route.nodeIds
                     and #route.edges == #route.nodeIds - 1
                     and #route.nodeIds >= 2
                     and route.nodeIds[1] == startId
                     and route.nodeIds[#route.nodeIds] == goalId
-                print("[Fix42-B] routeStructureValid=" .. tostring(routeValid))
+                print("[Fix42-C] routeNodes=" .. tostring(#route.nodeIds)
+                    .. " routeEdges=" .. tostring(#route.edges))
+                print("[Fix42-C] routeCost=" .. tostring(route.cost))
+                print("[Fix42-C] transitions WALK=" .. tostring(kinds.WALK)
+                    .. " SLOPE=" .. tostring(kinds.SLOPE)
+                    .. " JUMP=" .. tostring(kinds.JUMP)
+                    .. " CLIMB=" .. tostring(kinds.CLIMB)
+                    .. " FALL=" .. tostring(kinds.FALL))
+                print("[Fix42-C] routeStructureValid=" .. tostring(routeValid))
+
                 if routeValid then
-                    drawRoute(graph, route, "SproutFinder_Fix42B_AStarRoute")
-                    print("[Fix42-B] ROUTE VISUALIZED; CHARACTER NOT MOVED")
+                    drawRoute(graph, route, "SproutFinder_Fix42C_AStarRoute")
+                    print("[Fix42-C] ROUTE VISUALIZED")
+                    print("[Fix42-C] Character movement begins in 3 seconds")
+                    local controller = MovementController.new(
+                        player, graph, route, result.world, result.graphConfig, {
+                            arrivalHorizontal = 2.8,
+                            arrivalVertical = 4.5,
+                            stuckSeconds = 2.5,
+                            maxEdgeSeconds = 15,
+                            maxTotalSeconds = 100,
+                            countdownSeconds = 3
+                        }
+                    )
+                    local moved, movementResult = controller:run()
+                    if moved then
+                        print("[Fix42-C] MOVEMENT STATUS=Success")
+                        print("[Fix42-C] elapsed=" .. tostring(math.floor(movementResult.elapsed * 100) / 100))
+                        print("[Fix42-C] verifiedEdges=" .. tostring(movementResult.routeEdges))
+                    else
+                        warn("[Fix42-C] MOVEMENT STATUS=Aborted")
+                        warn("[Fix42-C] reason=" .. tostring(movementResult))
+                    end
                 else
-                    warn("[Fix42-B] ROUTE REJECTED: reconstruction validation failed")
+                    warn("[Fix42-C] ROUTE REJECTED: invalid route structure")
                 end
             else
-                warn("[Fix42-B] No route produced; character was not moved")
+                warn("[Fix42-C] A* did not produce a route; movement not started")
             end
+            result.world:destroy()
         end
     end
 end
