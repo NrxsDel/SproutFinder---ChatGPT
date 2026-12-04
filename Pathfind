@@ -1,9 +1,9 @@
 --[[
-SproutFinder Fix42-A COMPLETE SINGLE-FILE BUILD
-Contains: Navigation Graph + Bee Swarm World Adapter + In-Game Test Harness.
-No external module files or require() calls are needed.
-Runtime: Roblox client environment (Delta). Source avoids Luau-only syntax.
-This build scans and visualizes terrain only; it does not move the character.
+SPROUTFINDER FIX42-B COMPLETE SINGLE-FILE BUILD
+Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + in-game test harness.
+No external modules or require() calls are needed.
+Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
+This build plans and visualizes a route; it does not move the character.
 ]]
 local GraphModule
 do
@@ -1195,43 +1195,426 @@ end
 HarnessModule = Harness
 end
 
--- Start a conservative local terrain scan around the current character.
--- This only builds and visualizes the graph; it does not move the character.
-local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
-    radius = 32,
-    cellSize = 8,
-    workBudget = 6,
-    maxRayLayers = 8,
-    maxVisualNodes = 250,
-    maxVisualEdges = 350,
-    visualize = true,
-    onProgress = function(status)
-        if status.sampledCells > 0 and status.sampledCells % 20 == 0 then
-            print("[Fix42-A] phase=" .. tostring(status.phase)
-                .. " cells=" .. tostring(status.sampledCells)
-                .. " nodes=" .. tostring(status.acceptedSurfaces)
-                .. " edges=" .. tostring(status.acceptedTransitions))
+--[[
+SPROUTFINDER FIX42-B COMPLETE SINGLE-FILE BUILD
+Fix42-A 3D graph + Bee Swarm adapter + graph builder + custom A* planner + test harness.
+No external modules or require() calls. No PathfindingService. No character movement.
+Source uses standard Lua syntax; Roblox APIs are supplied by the Roblox client runtime.
+]]
+
+local AStar = {}
+AStar.VERSION = "42-B.1"
+
+local function finiteNumber(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+local function positionDistance(a, b)
+    local dx = a.x - b.x
+    local dy = a.y - b.y
+    local dz = a.z - b.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function nodePosition(node)
+    if type(node) ~= "table" or not finiteNumber(node.x)
+        or not finiteNumber(node.y) or not finiteNumber(node.z) then
+        return nil
+    end
+    return { x = node.x, y = node.y, z = node.z }
+end
+
+local function heapLess(a, b)
+    if math.abs(a.f - b.f) > 0.0000001 then return a.f < b.f end
+    if math.abs(a.h - b.h) > 0.0000001 then return a.h < b.h end
+    return a.serial < b.serial
+end
+
+local function heapPush(heap, entry)
+    heap.serial = heap.serial + 1
+    entry.serial = heap.serial
+    local items = heap.items
+    local index = #items + 1
+    items[index] = entry
+    while index > 1 do
+        local parent = math.floor(index / 2)
+        if not heapLess(items[index], items[parent]) then break end
+        items[index], items[parent] = items[parent], items[index]
+        index = parent
+    end
+end
+
+local function heapPop(heap)
+    local items = heap.items
+    local count = #items
+    if count == 0 then return nil end
+    local first = items[1]
+    local last = items[count]
+    items[count] = nil
+    if count > 1 then
+        items[1] = last
+        local index = 1
+        while true do
+            local left = index * 2
+            local right = left + 1
+            local smallest = index
+            if left <= #items and heapLess(items[left], items[smallest]) then
+                smallest = left
+            end
+            if right <= #items and heapLess(items[right], items[smallest]) then
+                smallest = right
+            end
+            if smallest == index then break end
+            items[index], items[smallest] = items[smallest], items[index]
+            index = smallest
         end
-    end,
-    onComplete = function(report)
-        print("[Fix42-A] COMPLETE")
-        print("[Fix42-A] valid=" .. tostring(report.valid))
-        print("[Fix42-A] nodes=" .. tostring(report.status.nodeCount))
-        print("[Fix42-A] transitions=" .. tostring(report.status.stats.acceptedTransitions))
-        print("[Fix42-A] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
-        print("[Fix42-A] visualization nodes=" .. tostring(report.visualization.nodesDrawn))
-        print("[Fix42-A] visualization edges=" .. tostring(report.visualization.edgesDrawn))
-        if not report.valid then
-            local i
-            for i = 1, #report.validationErrors do
-                warn("[Fix42-A] graph validation: " .. tostring(report.validationErrors[i]))
+    end
+    return first
+end
+
+local function validateForSearch(graph)
+    if type(graph) ~= "table" or type(graph.nodes) ~= "table"
+        or type(graph.edges) ~= "table" then
+        return false, "MissingNodesOrEdges"
+    end
+    local nodeCount = 0
+    local id, node
+    for id, node in pairs(graph.nodes) do
+        nodeCount = nodeCount + 1
+        if not nodePosition(node) then
+            return false, "InvalidNodePosition:" .. tostring(id)
+        end
+        if node.flowerTop == true or node.instanceName == "FlowerTop"
+            or node.name == "FlowerTop" then
+            return false, "FlowerTopNodeRejected:" .. tostring(id)
+        end
+        if type(graph.edges[id]) ~= "table" then
+            return false, "MissingAdjacencyList:" .. tostring(id)
+        end
+    end
+    if nodeCount == 0 then return false, "EmptyGraph" end
+    local fromId, outgoing, index, edge
+    for fromId, outgoing in pairs(graph.edges) do
+        if graph.nodes[fromId] == nil or type(outgoing) ~= "table" then
+            return false, "InvalidAdjacencyList:" .. tostring(fromId)
+        end
+        for index = 1, #outgoing do
+            edge = outgoing[index]
+            if type(edge) ~= "table" or graph.nodes[edge.to] == nil then
+                return false, "InvalidEdgeTarget:" .. tostring(fromId)
+            end
+            if not finiteNumber(edge.cost) or edge.cost < 0 then
+                return false, "InvalidEdgeCost:" .. tostring(fromId)
+            end
+            if edge.kind ~= "WALK" and edge.kind ~= "SLOPE"
+                and edge.kind ~= "JUMP" and edge.kind ~= "CLIMB"
+                and edge.kind ~= "FALL" then
+                return false, "InvalidTransitionKind:" .. tostring(fromId)
             end
         end
-    end,
-})
+    end
+    return true
+end
 
-if not result then
-    warn("[Fix42-A] FAILED: " .. tostring(runError))
+function AStar.solve(graph, startId, goalId, options)
+    options = options or {}
+    local started = os.clock()
+    local maxExpansions = math.max(1, math.floor(options.maxExpansions or 12000))
+    local maxRouteNodes = math.max(2, math.floor(options.maxRouteNodes or 2048))
+    local function result(status, reason, data)
+        local out = {
+            status = status, reason = reason, nodeIds = {}, edges = {},
+            positions = {}, cost = nil, expanded = 0, discovered = 0,
+            elapsed = os.clock() - started,
+            graphRevision = graph and graph.revision or nil
+        }
+        if data then
+            local key, value
+            for key, value in pairs(data) do out[key] = value end
+        end
+        return out
+    end
+
+    local valid, validationError = validateForSearch(graph)
+    if not valid then return result("InvalidGraph", validationError) end
+    local startNode = graph.nodes[startId]
+    local goalNode = graph.nodes[goalId]
+    if not startNode or not goalNode then
+        return result("InvalidGraph", "MissingStartOrGoal")
+    end
+    if startId == goalId then
+        return result("Success", nil, {
+            nodeIds = { startId }, positions = { nodePosition(startNode) },
+            cost = 0, discovered = 1
+        })
+    end
+
+    local function heuristic(id)
+        local value = positionDistance(graph.nodes[id], goalNode)
+        if not finiteNumber(value) or value < 0 then return nil end
+        return value
+    end
+
+    local initialH = heuristic(startId)
+    if initialH == nil then return result("InvalidGraph", "InvalidHeuristic") end
+    local open = { items = {}, serial = 0 }
+    local gScore = { [startId] = 0 }
+    local cameFrom = {}
+    local cameByEdge = {}
+    local closed = {}
+    local expanded = 0
+    local discovered = 1
+    heapPush(open, { id = startId, g = 0, h = initialH, f = initialH })
+
+    while #open.items > 0 do
+        local current = heapPop(open)
+        local best = gScore[current.id]
+        if best ~= nil and math.abs(current.g - best) <= 0.0000001
+            and not closed[current.id] then
+            if current.id == goalId then
+                local reverseIds = { goalId }
+                local reverseEdges = {}
+                local cursor = goalId
+                while cursor ~= startId do
+                    local previous = cameFrom[cursor]
+                    if previous == nil or cameByEdge[cursor] == nil then
+                        return result("InvalidGraph", "BrokenPredecessorChain", {
+                            expanded = expanded, discovered = discovered
+                        })
+                    end
+                    reverseEdges[#reverseEdges + 1] = cameByEdge[cursor]
+                    reverseIds[#reverseIds + 1] = previous
+                    cursor = previous
+                    if #reverseIds > maxRouteNodes then
+                        return result("RouteLimit", "MaxRouteNodesReached", {
+                            expanded = expanded, discovered = discovered
+                        })
+                    end
+                end
+                local ids, edges, positions = {}, {}, {}
+                local i
+                for i = #reverseIds, 1, -1 do
+                    ids[#ids + 1] = reverseIds[i]
+                    positions[#positions + 1] = nodePosition(graph.nodes[reverseIds[i]])
+                end
+                for i = #reverseEdges, 1, -1 do
+                    edges[#edges + 1] = reverseEdges[i]
+                end
+                if #edges ~= #ids - 1 then
+                    return result("InvalidGraph", "RouteEdgeCountMismatch", {
+                        expanded = expanded, discovered = discovered
+                    })
+                end
+                return result("Success", nil, {
+                    nodeIds = ids, edges = edges, positions = positions,
+                    cost = best, expanded = expanded, discovered = discovered
+                })
+            end
+
+            expanded = expanded + 1
+            if expanded > maxExpansions then
+                return result("ExpansionLimit", "MaxExpansionsReached", {
+                    expanded = expanded - 1, discovered = discovered
+                })
+            end
+            closed[current.id] = true
+            local outgoing = graph.edges[current.id]
+            local index, edge
+            for index = 1, #outgoing do
+                edge = outgoing[index]
+                local neighborId = edge.to
+                local tentative = best + edge.cost
+                local old = gScore[neighborId]
+                if old == nil or tentative + 0.0000001 < old then
+                    local h = heuristic(neighborId)
+                    if h == nil then
+                        return result("InvalidGraph", "InvalidHeuristic", {
+                            expanded = expanded, discovered = discovered
+                        })
+                    end
+                    cameFrom[neighborId] = current.id
+                    cameByEdge[neighborId] = edge
+                    gScore[neighborId] = tentative
+                    closed[neighborId] = nil
+                    if old == nil then discovered = discovered + 1 end
+                    heapPush(open, {
+                        id = neighborId, g = tentative, h = h, f = tentative + h
+                    })
+                end
+            end
+        end
+    end
+    return result("NoPath", "GoalUnreachable", {
+        expanded = expanded, discovered = discovered
+    })
+end
+
+local function nearestNode(graph, position)
+    local bestId, bestDistance = nil, math.huge
+    local id, node
+    for id, node in pairs(graph.nodes) do
+        local distance = positionDistance(node, position)
+        if distance < bestDistance then
+            bestDistance = distance
+            bestId = id
+        end
+    end
+    return bestId, bestDistance
+end
+
+local function farthestReachableNode(graph, startId)
+    local queue = { startId }
+    local head = 1
+    local visited = { [startId] = true }
+    local selected = startId
+    local selectedDistance = -1
+    local startPosition = graph.nodes[startId]
+    while head <= #queue do
+        local id = queue[head]
+        head = head + 1
+        local node = graph.nodes[id]
+        local distance = positionDistance(startPosition, node)
+        if distance > selectedDistance then
+            selectedDistance = distance
+            selected = id
+        end
+        local outgoing = graph.edges[id] or {}
+        local i
+        for i = 1, #outgoing do
+            local nextId = outgoing[i].to
+            if not visited[nextId] then
+                visited[nextId] = true
+                queue[#queue + 1] = nextId
+            end
+        end
+    end
+    return selected, #queue, selectedDistance
+end
+
+local function drawRoute(graph, route, folderName)
+    local folder = workspace:FindFirstChild(folderName)
+    if not folder then
+        folder = Instance.new("Folder")
+        folder.Name = folderName
+        folder.Parent = workspace
+    end
+    local i
+    for i = 1, #route.positions do
+        local p = route.positions[i]
+        local marker = Instance.new("Part")
+        marker.Name = "AStarRouteNode_" .. tostring(i)
+        marker.Shape = Enum.PartType.Ball
+        marker.Size = Vector3.new(1.15, 1.15, 1.15)
+        marker.Position = Vector3.new(p.x, p.y, p.z)
+        marker.Anchored = true
+        marker.CanCollide = false
+        marker.Material = Enum.Material.Neon
+        marker.Color = Color3.fromRGB(255, 210, 55)
+        marker.Parent = folder
+    end
+    for i = 1, #route.edges do
+        local a = route.positions[i]
+        local b = route.positions[i + 1]
+        local delta = Vector3.new(b.x - a.x, b.y - a.y, b.z - a.z)
+        local length = delta.Magnitude
+        if length > 0.05 then
+            local beam = Instance.new("Part")
+            beam.Name = "AStarRouteEdge_" .. tostring(i)
+            beam.Anchored = true
+            beam.CanCollide = false
+            beam.Material = Enum.Material.Neon
+            beam.Color = Color3.fromRGB(255, 170, 30)
+            beam.Size = Vector3.new(0.22, 0.22, length)
+            beam.CFrame = CFrame.new(
+                Vector3.new(a.x, a.y, a.z), Vector3.new(b.x, b.y, b.z)
+            ) * CFrame.new(0, 0, -length / 2)
+            beam.Parent = folder
+        end
+    end
+    return folder
+end
+
+-- Build Fix42-A graph, then test A* from the nearest graph node to the
+-- farthest node in that start node's directed reachable component.
+local player = game:GetService("Players").LocalPlayer
+local character = player and player.Character
+local root = character and character:FindFirstChild("HumanoidRootPart")
+if not root then
+    warn("[Fix42-B] FAILED: LocalPlayer HumanoidRootPart unavailable")
 else
-    print("[Fix42-A] Graph build finished. Character was not moved.")
+    local center = root.Position
+    local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
+        radius = 32,
+        cellSize = 8,
+        workBudget = 6,
+        maxRayLayers = 8,
+        maxVisualNodes = 250,
+        maxVisualEdges = 350,
+        visualize = true,
+        folderName = "SproutFinder_Fix42B_Graph",
+        onComplete = function(report)
+            print("[Fix42-B] GRAPH COMPLETE")
+            print("[Fix42-B] graphValid=" .. tostring(report.valid))
+            print("[Fix42-B] nodes=" .. tostring(report.status.nodeCount))
+            print("[Fix42-B] transitions=" .. tostring(report.status.stats.acceptedTransitions))
+            print("[Fix42-B] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
+        end
+    })
+
+    if not result then
+        warn("[Fix42-B] GRAPH BUILD FAILED: " .. tostring(runError))
+    elseif not result.valid then
+        warn("[Fix42-B] A* NOT RUN: graph validation failed")
+    else
+        local graph = result.graph
+        local startPosition = { x = center.X, y = center.Y, z = center.Z }
+        local startId, startDistance = nearestNode(graph, startPosition)
+        if not startId then
+            warn("[Fix42-B] A* FAILED: no graph start node")
+        else
+            local goalId, reachableCount, span = farthestReachableNode(graph, startId)
+            local route = AStar.solve(graph, startId, goalId, {
+                maxExpansions = 12000,
+                maxRouteNodes = 2048
+            })
+            print("[Fix42-B] ASTAR STATUS=" .. tostring(route.status))
+            print("[Fix42-B] reason=" .. tostring(route.reason))
+            print("[Fix42-B] start=" .. tostring(startId) .. " goal=" .. tostring(goalId))
+            print("[Fix42-B] startDistance=" .. tostring(math.floor(startDistance * 100) / 100))
+            print("[Fix42-B] reachableNodes=" .. tostring(reachableCount))
+            print("[Fix42-B] reachableSpan=" .. tostring(math.floor(span * 100) / 100))
+            print("[Fix42-B] expanded=" .. tostring(route.expanded)
+                .. " discovered=" .. tostring(route.discovered))
+            if route.status == "Success" then
+                local kinds = { WALK = 0, SLOPE = 0, JUMP = 0, CLIMB = 0, FALL = 0 }
+                local i
+                for i = 1, #route.edges do
+                    local kind = route.edges[i].kind
+                    kinds[kind] = (kinds[kind] or 0) + 1
+                end
+                print("[Fix42-B] routeNodes=" .. tostring(#route.nodeIds)
+                    .. " routeEdges=" .. tostring(#route.edges))
+                print("[Fix42-B] routeCost=" .. tostring(route.cost))
+                print("[Fix42-B] transitions WALK=" .. tostring(kinds.WALK)
+                    .. " SLOPE=" .. tostring(kinds.SLOPE)
+                    .. " JUMP=" .. tostring(kinds.JUMP)
+                    .. " CLIMB=" .. tostring(kinds.CLIMB)
+                    .. " FALL=" .. tostring(kinds.FALL))
+                local routeValid = #route.positions == #route.nodeIds
+                    and #route.edges == #route.nodeIds - 1
+                    and route.nodeIds[1] == startId
+                    and route.nodeIds[#route.nodeIds] == goalId
+                print("[Fix42-B] routeStructureValid=" .. tostring(routeValid))
+                if routeValid then
+                    drawRoute(graph, route, "SproutFinder_Fix42B_AStarRoute")
+                    print("[Fix42-B] ROUTE VISUALIZED; CHARACTER NOT MOVED")
+                else
+                    warn("[Fix42-B] ROUTE REJECTED: reconstruction validation failed")
+                end
+            else
+                warn("[Fix42-B] No route produced; character was not moved")
+            end
+        end
+    end
 end
