@@ -747,6 +747,44 @@ function Adapter.new(options)
         return nil
     end
 
+    -- Probe through non-collidable/decorative hits instead of treating the
+    -- first raycast result as the player's supporting floor.
+    function self:findWalkableGround(rootPosition, config)
+        config = config or {}
+        local origin = rootPosition + Vector3.new(0, 2, 0)
+        local direction = Vector3.new(0, -16, 0)
+        local excluded = {}
+        local lastReason = "NoRaycastHit"
+        local attempt
+        for attempt = 1, 16 do
+            local hit = self:_raycast(origin, direction, excluded)
+            if not hit then break end
+            local part = hit.Instance
+            local verticalGap = rootPosition.Y - hit.Position.Y
+            if isBasePart(part) and part.CanCollide
+                and hit.Normal.Y >= (config.minNormalY or 0.70)
+                and verticalGap >= -1 and verticalGap <= (config.maxGroundGap or 8) then
+                return hit, {
+                    partName = part.Name,
+                    normalY = hit.Normal.Y,
+                    verticalGap = verticalGap,
+                    attempts = attempt,
+                }
+            end
+            if not isBasePart(part) or not part.CanCollide then
+                lastReason = "NonCollidableHit:" .. tostring(part and part.Name)
+            elseif hit.Normal.Y < (config.minNormalY or 0.70) then
+                lastReason = "SurfaceTooSteep:normalY=" .. tostring(hit.Normal.Y)
+            elseif verticalGap > (config.maxGroundGap or 8) then
+                lastReason = "GroundTooFar:gap=" .. tostring(verticalGap)
+            else
+                lastReason = "InvalidGroundHit"
+            end
+            excluded[#excluded + 1] = part
+        end
+        return nil, lastReason
+    end
+
     function self:sampleSurfaces(x, z, config)
         if not isFinite(x) or not isFinite(z) then return {} end
         local topY = math.min(self.settings.maxY, config.maxY or self.settings.maxY)
@@ -1519,6 +1557,41 @@ local function selectReachableEndpoints(graph, playerPosition, maxStartDistance)
     return best
 end
 
+local function diagnoseNearbyConnectivity(graph, playerPosition, radius)
+    local nearby = 0
+    local withOutgoing = 0
+    local routable = 0
+    local nearestId, nearestDistance = nil, math.huge
+    local nearestOutgoing = 0
+    local bestReachable, bestSpan = 0, 0
+    local id, node
+    for id, node in pairs(graph.nodes) do
+        local distance = positionDistance(node, playerPosition)
+        local outgoing = graph.edges[id] or {}
+        if distance < nearestDistance then
+            nearestId, nearestDistance = id, distance
+            nearestOutgoing = #outgoing
+        end
+        if distance <= radius then
+            nearby = nearby + 1
+            if #outgoing > 0 then withOutgoing = withOutgoing + 1 end
+            local _, count, span = reachableComponent(graph, id)
+            if count >= 2 and span >= 1.5 then routable = routable + 1 end
+            if count > bestReachable then
+                bestReachable, bestSpan = count, span
+            elseif count == bestReachable and span > bestSpan then
+                bestSpan = span
+            end
+        end
+    end
+    return {
+        nearby = nearby, withOutgoing = withOutgoing, routable = routable,
+        nearestId = nearestId, nearestDistance = nearestDistance,
+        nearestOutgoing = nearestOutgoing,
+        bestReachable = bestReachable, bestSpan = bestSpan,
+    }
+end
+
 local function drawRoute(graph, route, folderName)
     local folder = workspace:FindFirstChild(folderName)
     if not folder then
@@ -1763,11 +1836,20 @@ function MovementController:run()
         return false, "PlayerMovedDuringCountdown"
     end
 
-    -- Find the actual floor beneath the player, excluding FlowerTop through the adapter.
-    local floorHit = self.world:_raycast(root.Position, Vector3.new(0, -14, 0), nil)
-    if not floorHit or not floorHit.Instance.CanCollide or floorHit.Normal.Y < 0.70 then
-        return false, "PlayerGroundNotFound"
+    -- Find the actual floor beneath the player. Skip decorative/non-collidable
+    -- ray hits and continue probing; FlowerTop remains excluded by the adapter.
+    local floorHit, groundDiagnostic = self.world:findWalkableGround(root.Position, {
+        minNormalY = self.graphConfig.minNormalY or 0.70,
+        maxGroundGap = 8,
+    })
+    if not floorHit then
+        warn("[Fix42-C] groundProbe=" .. tostring(groundDiagnostic))
+        return false, "PlayerGroundNotFound:" .. tostring(groundDiagnostic)
     end
+    print("[Fix42-C] groundProbe=Valid part=" .. tostring(groundDiagnostic.partName)
+        .. " normalY=" .. tostring(groundDiagnostic.normalY)
+        .. " gap=" .. tostring(groundDiagnostic.verticalGap)
+        .. " hits=" .. tostring(groundDiagnostic.attempts))
     local playerSurface = {
         x = floorHit.Position.X, y = floorHit.Position.Y, z = floorHit.Position.Z,
         nx = floorHit.Normal.X, ny = floorHit.Normal.Y, nz = floorHit.Normal.Z,
@@ -1870,8 +1952,15 @@ else
         local endpoints = selectReachableEndpoints(graph, startPosition, 16)
         if not endpoints then
             warn("[Fix42-C] NO ROUTABLE COMPONENT within 16 studs")
+            local connectivity = diagnoseNearbyConnectivity(graph, startPosition, 16)
             print("[Fix42-C] nearestNode=" .. tostring(nearestId)
                 .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
+            print("[Fix42-C] nearbyNodes=" .. tostring(connectivity.nearby)
+                .. " nearbyWithOutgoing=" .. tostring(connectivity.withOutgoing)
+                .. " nearbyRoutable=" .. tostring(connectivity.routable))
+            print("[Fix42-C] nearestOutgoing=" .. tostring(connectivity.nearestOutgoing)
+                .. " bestReachable=" .. tostring(connectivity.bestReachable)
+                .. " bestSpan=" .. tostring(math.floor(connectivity.bestSpan * 100) / 100))
             result.world:destroy()
         else
             local startId = endpoints.startId
