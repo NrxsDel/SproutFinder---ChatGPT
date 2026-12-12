@@ -1,10 +1,6 @@
---[[
-SPROUTFINDER FIX42-C v6 COMPLETE SINGLE-FILE BUILD
-Contains: Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
-No external modules or require() calls are needed.
-Runtime: Roblox client environment (Delta). Source uses standard Lua syntax.
-Fix42-C v12 adds a safe RUN AGAIN control, detailed endpoint and transition diagnostics, a touch-friendly console, and a middle-right version label.
-]]
+-- SproutFinder Fix42-A.2 standalone graph and world adapter.
+-- Extracted and corrected from Fix42-C v12. Fix41 is not modified.
+-- Load this file with loadstring(... )() to obtain Graph and Adapter modules.
 local GraphModule
 do
 --[[
@@ -51,7 +47,7 @@ do
 ]]
 
 local Fix42A = {}
-Fix42A.VERSION = "42-A.1"
+Fix42A.VERSION = "42-A.2"
 
 local DEFAULTS = {
     minX = -128,
@@ -64,6 +60,10 @@ local DEFAULTS = {
     maxSlopeDegrees = 45,
     slopeTransitionDegrees = 8,
     maxWalkStep = 3.5,
+    maxWalkSlopeRise = 10,
+    maxFlatGapJump = 12,
+    groundContinuityStep = 1.5,
+    maxSupportGap = 2.0,
     maxJumpRise = 12,
     maxJumpHorizontal = 12,
     maxFallDrop = 28,
@@ -453,24 +453,32 @@ function Fix42A:_tryTransition(fromNode, toNode)
     end
 
     if not kind and normalRange then
-        if absoluteVertical <= config.maxWalkStep then
-            if slope >= config.slopeTransitionDegrees then
-                kind = "SLOPE"
-            else
-                kind = "WALK"
-            end
-        elseif vertical > 0 then
-            if vertical <= config.maxJumpRise and horizontal <= config.maxJumpHorizontal then
-                kind = "JUMP"
-            end
-        else
-            if absoluteVertical <= config.maxFallDrop and horizontal <= config.maxFallHorizontal then
-                kind = "FALL"
-            end
+        local walkLike = slope >= config.slopeTransitionDegrees
+        local permittedWalkRise = walkLike and (config.maxWalkSlopeRise or 10) or config.maxWalkStep
+        if absoluteVertical <= permittedWalkRise then
+            kind = walkLike and "SLOPE" or "WALK"
+        elseif vertical > 0 and vertical <= config.maxJumpRise
+            and horizontal <= config.maxJumpHorizontal then
+            kind = "JUMP"
+        elseif vertical < 0 and absoluteVertical <= config.maxFallDrop
+            and horizontal <= config.maxFallHorizontal then
+            kind = "FALL"
         end
     end
-
-    if not kind or not VALID_TRANSITIONS[kind] then return end
+    -- A same-height gap may be jumpable. The adapter must first reject WALK
+    -- because of missing support, then explicitly validate the jump landing.
+    if kind == "WALK" or kind == "SLOPE" then
+        local okWalk, canWalk, walkMeta = callAdapter(self.world, "canTraverse", fromNode, toNode, kind, config)
+        if not okWalk then
+            self.stats.adapterErrors = self.stats.adapterErrors + 1
+            return
+        end
+        if canWalk ~= true and type(walkMeta) == "table"
+            and walkMeta.reason == "UNSUPPORTED_GAP"
+            and horizontal <= (config.maxFlatGapJump or config.maxJumpHorizontal) then
+            kind = "JUMP"
+        end
+    end
 
     if not kind or not VALID_TRANSITIONS[kind] then return end
     self.stats.candidateTransitions = self.stats.candidateTransitions + 1
@@ -656,7 +664,7 @@ do
 ]]
 
 local Adapter = {}
-Adapter.VERSION = "42-A.Adapter.1"
+Adapter.VERSION = "42-A.Adapter.2"
 
 local function isFinite(value)
     return type(value) == "number"
@@ -687,28 +695,14 @@ local function isFlowerTop(instance)
 end
 
 local function hasLadderSurface(instance)
-    if not isBasePart(instance) then return false end
-    local surfaceNames = { "FrontSurface", "BackSurface", "LeftSurface", "RightSurface" }
-    local i, propertyName
-    for i = 1, #surfaceNames do
-        propertyName = surfaceNames[i]
-        local ok, value = pcall(function()
-            return instance[propertyName]
-        end)
-        local enumOk, ladderSurface = pcall(function()
-            return Enum.SurfaceType.Ladder
-        end)
-        if ok and enumOk and ladderSurface ~= nil and value == ladderSurface then
-            return true
-        end
-    end
+    -- Roblox SurfaceType does not define Ladder. TrussParts and explicit
+    -- Climbable attributes are the supported signals.
     return false
 end
 
 local function isClimbable(instance)
     if not isBasePart(instance) then return false end
     if instance:IsA("TrussPart") then return true, "TrussPart" end
-    if hasLadderSurface(instance) then return true, "LadderSurface" end
     local ok, attribute = pcall(function()
         return instance:GetAttribute("Climbable")
     end)
@@ -916,9 +910,22 @@ function Adapter.new(options)
                 excluded[#excluded + 1] = part
             else
                 excluded[#excluded + 1] = part
-                if isBasePart(part) and part.CanCollide
+                if isBasePart(part) and part.CanCollide and not findHumanoidModel(part)
                    and result.Normal.Y >= (config.minNormalY or 0.70) then
                     local position = result.Position
+                    local headroom = self.workspace:GetPartBoundsInBox(
+                        CFrame.new(position + Vector3.new(0, self.settings.bodyHeight * 0.5 + 0.15, 0)),
+                        Vector3.new(self.settings.bodyWidth, self.settings.bodyHeight, self.settings.bodyWidth),
+                        makeOverlapParams(self:_exclusions({part}))
+                    )
+                    local clear = true
+                    for _, obstruction in ipairs(headroom) do
+                        if obstruction.CanCollide and not isFlowerTop(obstruction)
+                            and not findHumanoidModel(obstruction) then
+                            clear = false
+                            break
+                        end
+                    end
                     found[#found + 1] = {
                         x = position.X,
                         y = position.Y,
@@ -926,7 +933,7 @@ function Adapter.new(options)
                         nx = result.Normal.X,
                         ny = result.Normal.Y,
                         nz = result.Normal.Z,
-                        clear = true,
+                        clear = clear,
                         flowerTop = false,
                         instanceName = part.Name,
                         name = part.Name,
@@ -979,7 +986,7 @@ function Adapter.new(options)
                     local rayEnd = point + offset
                     local rayDirection = rayEnd - rayStart
                     if rayDirection.Magnitude > 0 then
-                        local obstruction = self:_raycast(rayStart, rayDirection, nil)
+                        local obstruction = self:_raycast(rayStart, rayDirection, supportParts)
                         if obstruction and obstruction.Instance.CanCollide then
                             return false, { reason = "RAYCAST_BLOCKED", part = obstruction.Instance }
                         end
@@ -1012,6 +1019,7 @@ function Adapter.new(options)
                     end
                 end
             end
+            previousPoint = point
         end
         return true
     end
@@ -1031,7 +1039,9 @@ function Adapter.new(options)
         local verticalDelta = toPosition.Y - fromPosition.Y
 
         if transitionKind == "WALK" or transitionKind == "SLOPE" then
-            if math.abs(verticalDelta) > (config.maxWalkStep or 3.5) then
+            local limit = transitionKind == "SLOPE"
+                and (config.maxWalkSlopeRise or 10) or (config.maxWalkStep or 3.5)
+            if math.abs(verticalDelta) > limit then
                 return false, { reason = "WALK_STEP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
             end
             local supportParts = {}
@@ -1048,9 +1058,25 @@ function Adapter.new(options)
                     horizontalDistance = horizontalDistance,
                 }
             end
+            -- Every sampled location must have supporting ground near the
+            -- interpolated surface elevation. This rejects bridges over voids.
+            local checks = math.max(2, math.ceil(horizontalDistance /
+                math.max(0.5, config.groundContinuityStep or 1.5)))
+            for i = 0, checks do
+                local alpha = i / checks
+                local expected = fromPosition:Lerp(toPosition, alpha)
+                local ground = self:_raycast(expected + Vector3.new(0, 1.5, 0),
+                    Vector3.new(0, -4.5, 0), nil)
+                if not ground or not ground.Instance.CanCollide
+                    or findHumanoidModel(ground.Instance)
+                    or ground.Normal.Y < (config.minNormalY or 0.70)
+                    or math.abs(ground.Position.Y - expected.Y) > (config.maxSupportGap or 2) then
+                    return false, { reason = "UNSUPPORTED_GAP", sample = i, samples = checks }
+                end
+            end
             return true, { horizontalDistance = horizontalDistance }
         elseif transitionKind == "JUMP" then
-            if verticalDelta <= 0 then return false end
+            if verticalDelta < -(config.maxSupportGap or 2) then return false end
             if verticalDelta > (config.maxJumpRise or 12) then return false end
             local supportParts = {}
             local fromPart = fromSurface.metadata and fromSurface.metadata.part
@@ -1066,6 +1092,14 @@ function Adapter.new(options)
                     horizontalDistance = horizontalDistance,
                     rise = verticalDelta,
                 }
+            end
+            local landing = self:_raycast(toPosition + Vector3.new(0, 2, 0),
+                Vector3.new(0, -5, 0), nil)
+            if not landing or not landing.Instance.CanCollide
+                or findHumanoidModel(landing.Instance)
+                or landing.Normal.Y < (config.minNormalY or 0.70)
+                or math.abs(landing.Position.Y - toPosition.Y) > (config.maxSupportGap or 2) then
+                return false, { reason = "JUMP_LANDING_INVALID" }
             end
             return true, { horizontalDistance = horizontalDistance, rise = verticalDelta }
         elseif transitionKind == "FALL" then
@@ -1121,7 +1155,17 @@ function Adapter.new(options)
             if isFlowerTop(part) then
                 self:_addFlowerTop(part)
             elseif isClimbable(part) then
-                return true, { climbablePart = part }
+                local partBottom = part.Position.Y - part.Size.Y * 0.5
+                local partTop = part.Position.Y + part.Size.Y * 0.5
+                local lowY = math.min(a.Y, b.Y)
+                local highY = math.max(a.Y, b.Y)
+                local nearA = Vector3.new(a.X, 0, a.Z) - Vector3.new(part.Position.X, 0, part.Position.Z)
+                local nearB = Vector3.new(b.X, 0, b.Z) - Vector3.new(part.Position.X, 0, part.Position.Z)
+                local reach = math.max(part.Size.X, part.Size.Z) * 0.5 + self.settings.climbSearchWidth
+                if partBottom <= lowY + 2 and partTop >= highY - 2
+                    and nearA.Magnitude <= reach and nearB.Magnitude <= reach then
+                    return true, { climbablePart = part }
+                end
             end
         end
         return false
@@ -1318,1505 +1362,5 @@ end
 
 AdapterModule = Adapter
 end
-local HarnessModule
-do
---[[
-    SproutFinder Fix42-A In-Game Test Harness
-    Standard Lua 5.1-compatible syntax; Roblox APIs are used at runtime.
 
-      local result = Harness.run(Graph, Adapter, { radius = 48 })
-
-    The harness incrementally scans around the local character, validates the
-    graph, and optionally draws a limited sample of nodes and transitions.
-]]
-
-local Harness = {}
-Harness.VERSION = "42-A.Test.1"
-
-local function finite(value)
-    return type(value) == "number"
-       and value == value
-       and value ~= math.huge
-       and value ~= -math.huge
-end
-
-local function makeFolder(parent, name)
-    local old = parent:FindFirstChild(name)
-    if old then old:Destroy() end
-    local folder = Instance.new("Folder")
-    folder.Name = name
-    folder.Parent = parent
-    return folder
-end
-
-local function makeMarker(parent, position, color, size)
-    local part = Instance.new("Part")
-    part.Name = "Fix42A_Node"
-    part.Shape = Enum.PartType.Ball
-    part.Size = Vector3.new(size, size, size)
-    part.Position = position
-    part.Anchored = true
-    part.CanCollide = false
-    part.CanTouch = false
-    part.CanQuery = false
-    part.Material = Enum.Material.Neon
-    part.Color = color
-    part.Parent = parent
-    return part
-end
-
-local function makeLink(parent, fromPosition, toPosition, color, thickness)
-    local delta = toPosition - fromPosition
-    local length = delta.Magnitude
-    if length <= 0.05 then return nil end
-    local part = Instance.new("Part")
-    part.Name = "Fix42A_Edge"
-    part.Anchored = true
-    part.CanCollide = false
-    part.CanTouch = false
-    part.CanQuery = false
-    part.Material = Enum.Material.Neon
-    part.Color = color
-    part.Size = Vector3.new(thickness, thickness, length)
-    part.CFrame = CFrame.lookAt((fromPosition + toPosition) * 0.5, toPosition)
-    part.Parent = parent
-    return part
-end
-
-local EDGE_COLORS = {
-    WALK = Color3.fromRGB(80, 220, 120),
-    SLOPE = Color3.fromRGB(80, 170, 255),
-    JUMP = Color3.fromRGB(255, 210, 70),
-    CLIMB = Color3.fromRGB(210, 100, 255),
-    FALL = Color3.fromRGB(255, 130, 70),
-}
-
-function Harness.run(GraphModule, AdapterModule, options)
-    options = options or {}
-    if type(GraphModule) ~= "table" or type(AdapterModule) ~= "table" then
-        return nil, "Graph and Adapter modules are required"
-    end
-
-    local players = game:GetService("Players")
-    local player = players.LocalPlayer
-    if not player then return nil, "LocalPlayer is unavailable" end
-    local character = player.Character
-    if not character then return nil, "Character is unavailable" end
-    local root = character:FindFirstChild("HumanoidRootPart")
-    if not root then return nil, "HumanoidRootPart is unavailable" end
-
-    local radius = options.radius or 48
-    local cellSize = options.cellSize or 8
-    local center = options.center or root.Position
-    local graphConfig = {
-        minX = center.X - radius,
-        maxX = center.X + radius,
-        minZ = center.Z - radius,
-        maxZ = center.Z + radius,
-        minY = options.minY or (center.Y - 100),
-        maxY = options.maxY or (center.Y + 100),
-        cellSize = cellSize,
-        maxSurfacesPerCell = options.maxSurfacesPerCell or 6,
-        minNormalY = options.minNormalY or 0.70,
-        maxSlopeDegrees = options.maxSlopeDegrees or 45,
-        slopeTransitionDegrees = options.slopeTransitionDegrees or 8,
-        maxWalkStep = options.maxWalkStep or 3.5,
-        maxJumpRise = options.maxJumpRise or 12,
-        maxJumpHorizontal = options.maxJumpHorizontal or 12,
-        maxFallDrop = options.maxFallDrop or 28,
-        maxFallHorizontal = options.maxFallHorizontal or 12,
-        maxNeighborHorizontal = options.maxNeighborHorizontal or 12,
-        maxVerticalDifference = options.maxVerticalDifference or 32,
-        maxClimbVerticalDifference = options.maxClimbVerticalDifference or 64,
-        maxCandidateNodesPerNode = options.maxCandidateNodesPerNode or 64,
-    }
-
-    local world = AdapterModule.new({
-        character = character,
-        minY = graphConfig.minY,
-        maxY = graphConfig.maxY,
-        maxRayLayers = options.maxRayLayers or 10,
-        bodyWidth = options.bodyWidth or 3.5,
-        bodyHeight = options.bodyHeight or 5.5,
-        clearanceStep = options.clearanceStep or 3,
-    })
-
-    local builder, builderError = GraphModule.new(graphConfig, world)
-    if not builder then
-        world:destroy()
-        return nil, builderError
-    end
-
-    local workBudget = options.workBudget or 8
-    local progressCallback = options.onProgress
-    while not builder:isDone() do
-        local status = builder:step(workBudget)
-        if type(progressCallback) == "function" then
-            pcall(progressCallback, status)
-        end
-        if not status.done then
-            if type(options.yieldFunction) == "function" then
-                options.yieldFunction()
-            else
-                wait()
-            end
-        end
-    end
-
-    local status = builder:getStatus()
-    if status.failed then
-        world:destroy()
-        return nil, status.error
-    end
-
-    local graph, graphError = builder:getGraph()
-    if not graph then
-        world:destroy()
-        return nil, graphError
-    end
-
-    local valid, validationErrors = GraphModule.validateGraph(graph)
-    local diagnostics = world:getDiagnostics(center, radius)
-    local result = {
-        graph = graph,
-        graphConfig = graphConfig,
-        world = world,
-        status = status,
-        valid = valid,
-        validationErrors = validationErrors,
-        adapterDiagnostics = diagnostics,
-        origin = center,
-    }
-
-    if options.visualize ~= false then
-        local folder = makeFolder(workspace, options.folderName or "SproutFinder_Fix42A_Debug")
-        local maxNodes = options.maxVisualNodes or 350
-        local maxEdges = options.maxVisualEdges or 500
-        local nodeCount = 0
-        local edgeCount = 0
-        local nodeId, node
-        for nodeId, node in pairs(graph.nodes) do
-            if nodeCount >= maxNodes then break end
-            makeMarker(folder, Vector3.new(node.x, node.y, node.z), Color3.fromRGB(70, 220, 130), 0.65)
-            nodeCount = nodeCount + 1
-        end
-
-        local fromId, edges, i, edge, target
-        for fromId, edges in pairs(graph.edges) do
-            if edgeCount >= maxEdges then break end
-            local source = graph.nodes[fromId]
-            for i = 1, #edges do
-                if edgeCount >= maxEdges then break end
-                edge = edges[i]
-                target = graph.nodes[edge.to]
-                if source and target then
-                    makeLink(
-                        folder,
-                        Vector3.new(source.x, source.y, source.z),
-                        Vector3.new(target.x, target.y, target.z),
-                        EDGE_COLORS[edge.kind] or Color3.new(1, 1, 1),
-                        0.12
-                    )
-                    edgeCount = edgeCount + 1
-                end
-            end
-        end
-        result.visualization = {
-            folder = folder,
-            nodesDrawn = nodeCount,
-            edgesDrawn = edgeCount,
-        }
-    end
-
-    if type(options.onComplete) == "function" then
-        pcall(options.onComplete, result)
-    end
-
-    if options.keepAdapter ~= true then world:destroy() end
-    return result
-end
-
-function Harness.clearVisualization(name)
-    local folder = workspace:FindFirstChild(name or "SproutFinder_Fix42A_Debug")
-    if folder then folder:Destroy() return true end
-    return false
-end
-
-HarnessModule = Harness
-end
-
---[[
-SPROUTFINDER FIX42-C COMPLETE SINGLE-FILE BUILD
-Fix42-A 3D graph + Bee Swarm adapter + custom A* planner + monitored movement controller.
-No external modules or require() calls. No PathfindingService. Movement is executed only after graph and route validation.
-Source uses standard Lua syntax; Roblox APIs are supplied by the Roblox client runtime.
-]]
-
-local AStar = {}
-AStar.VERSION = "42-B.2"
-
-local function finiteNumber(value)
-    return type(value) == "number" and value == value
-        and value ~= math.huge and value ~= -math.huge
-end
-
-local function positionDistance(a, b)
-    local dx = a.x - b.x
-    local dy = a.y - b.y
-    local dz = a.z - b.z
-    return math.sqrt(dx * dx + dy * dy + dz * dz)
-end
-
-local function nodePosition(node)
-    if type(node) ~= "table" or not finiteNumber(node.x)
-        or not finiteNumber(node.y) or not finiteNumber(node.z) then
-        return nil
-    end
-    return { x = node.x, y = node.y, z = node.z }
-end
-
-local function heapLess(a, b)
-    if math.abs(a.f - b.f) > 0.0000001 then return a.f < b.f end
-    if math.abs(a.h - b.h) > 0.0000001 then return a.h < b.h end
-    return a.serial < b.serial
-end
-
-local function heapPush(heap, entry)
-    heap.serial = heap.serial + 1
-    entry.serial = heap.serial
-    local items = heap.items
-    local index = #items + 1
-    items[index] = entry
-    while index > 1 do
-        local parent = math.floor(index / 2)
-        if not heapLess(items[index], items[parent]) then break end
-        items[index], items[parent] = items[parent], items[index]
-        index = parent
-    end
-end
-
-local function heapPop(heap)
-    local items = heap.items
-    local count = #items
-    if count == 0 then return nil end
-    local first = items[1]
-    local last = items[count]
-    items[count] = nil
-    if count > 1 then
-        items[1] = last
-        local index = 1
-        while true do
-            local left = index * 2
-            local right = left + 1
-            local smallest = index
-            if left <= #items and heapLess(items[left], items[smallest]) then
-                smallest = left
-            end
-            if right <= #items and heapLess(items[right], items[smallest]) then
-                smallest = right
-            end
-            if smallest == index then break end
-            items[index], items[smallest] = items[smallest], items[index]
-            index = smallest
-        end
-    end
-    return first
-end
-
-local function validateForSearch(graph)
-    if type(graph) ~= "table" or type(graph.nodes) ~= "table"
-        or type(graph.edges) ~= "table" then
-        return false, "MissingNodesOrEdges"
-    end
-    local nodeCount = 0
-    local id, node
-    for id, node in pairs(graph.nodes) do
-        nodeCount = nodeCount + 1
-        if not nodePosition(node) then
-            return false, "InvalidNodePosition:" .. tostring(id)
-        end
-        if node.flowerTop == true or node.instanceName == "FlowerTop"
-            or node.name == "FlowerTop" then
-            return false, "FlowerTopNodeRejected:" .. tostring(id)
-        end
-        if type(graph.edges[id]) ~= "table" then
-            return false, "MissingAdjacencyList:" .. tostring(id)
-        end
-    end
-    if nodeCount == 0 then return false, "EmptyGraph" end
-    local fromId, outgoing, index, edge
-    for fromId, outgoing in pairs(graph.edges) do
-        if graph.nodes[fromId] == nil or type(outgoing) ~= "table" then
-            return false, "InvalidAdjacencyList:" .. tostring(fromId)
-        end
-        for index = 1, #outgoing do
-            edge = outgoing[index]
-            if type(edge) ~= "table" or graph.nodes[edge.to] == nil then
-                return false, "InvalidEdgeTarget:" .. tostring(fromId)
-            end
-            if not finiteNumber(edge.cost) or edge.cost < 0 then
-                return false, "InvalidEdgeCost:" .. tostring(fromId)
-            end
-            if edge.kind ~= "WALK" and edge.kind ~= "SLOPE"
-                and edge.kind ~= "JUMP" and edge.kind ~= "CLIMB"
-                and edge.kind ~= "FALL" then
-                return false, "InvalidTransitionKind:" .. tostring(fromId)
-            end
-        end
-    end
-    return true
-end
-
-function AStar.solve(graph, startId, goalId, options)
-    options = options or {}
-    local started = os.clock()
-    local maxExpansions = math.max(1, math.floor(options.maxExpansions or 12000))
-    local maxRouteNodes = math.max(2, math.floor(options.maxRouteNodes or 2048))
-    local function result(status, reason, data)
-        local out = {
-            status = status, reason = reason, nodeIds = {}, edges = {},
-            positions = {}, cost = nil, expanded = 0, discovered = 0,
-            elapsed = os.clock() - started,
-            graphRevision = graph and graph.revision or nil
-        }
-        if data then
-            local key, value
-            for key, value in pairs(data) do out[key] = value end
-        end
-        return out
-    end
-
-    local valid, validationError = validateForSearch(graph)
-    if not valid then return result("InvalidGraph", validationError) end
-    local startNode = graph.nodes[startId]
-    local goalNode = graph.nodes[goalId]
-    if not startNode or not goalNode then
-        return result("InvalidGraph", "MissingStartOrGoal")
-    end
-    if startId == goalId then
-        return result("Success", nil, {
-            nodeIds = { startId }, positions = { nodePosition(startNode) },
-            cost = 0, discovered = 1
-        })
-    end
-
-    local function heuristic(id)
-        local value = positionDistance(graph.nodes[id], goalNode)
-        if not finiteNumber(value) or value < 0 then return nil end
-        return value
-    end
-
-    local initialH = heuristic(startId)
-    if initialH == nil then return result("InvalidGraph", "InvalidHeuristic") end
-    local open = { items = {}, serial = 0 }
-    local gScore = { [startId] = 0 }
-    local cameFrom = {}
-    local cameByEdge = {}
-    local closed = {}
-    local expanded = 0
-    local discovered = 1
-    heapPush(open, { id = startId, g = 0, h = initialH, f = initialH })
-
-    while #open.items > 0 do
-        local current = heapPop(open)
-        local best = gScore[current.id]
-        if best ~= nil and math.abs(current.g - best) <= 0.0000001
-            and not closed[current.id] then
-            if current.id == goalId then
-                local reverseIds = { goalId }
-                local reverseEdges = {}
-                local cursor = goalId
-                while cursor ~= startId do
-                    local previous = cameFrom[cursor]
-                    if previous == nil or cameByEdge[cursor] == nil then
-                        return result("InvalidGraph", "BrokenPredecessorChain", {
-                            expanded = expanded, discovered = discovered
-                        })
-                    end
-                    reverseEdges[#reverseEdges + 1] = cameByEdge[cursor]
-                    reverseIds[#reverseIds + 1] = previous
-                    cursor = previous
-                    if #reverseIds > maxRouteNodes then
-                        return result("RouteLimit", "MaxRouteNodesReached", {
-                            expanded = expanded, discovered = discovered
-                        })
-                    end
-                end
-                local ids, edges, positions = {}, {}, {}
-                local i
-                for i = #reverseIds, 1, -1 do
-                    ids[#ids + 1] = reverseIds[i]
-                    positions[#positions + 1] = nodePosition(graph.nodes[reverseIds[i]])
-                end
-                for i = #reverseEdges, 1, -1 do
-                    edges[#edges + 1] = reverseEdges[i]
-                end
-                if #edges ~= #ids - 1 then
-                    return result("InvalidGraph", "RouteEdgeCountMismatch", {
-                        expanded = expanded, discovered = discovered
-                    })
-                end
-                return result("Success", nil, {
-                    nodeIds = ids, edges = edges, positions = positions,
-                    cost = best, expanded = expanded, discovered = discovered
-                })
-            end
-
-            expanded = expanded + 1
-            if expanded > maxExpansions then
-                return result("ExpansionLimit", "MaxExpansionsReached", {
-                    expanded = expanded - 1, discovered = discovered
-                })
-            end
-            closed[current.id] = true
-            local outgoing = graph.edges[current.id]
-            local index, edge
-            for index = 1, #outgoing do
-                edge = outgoing[index]
-                local neighborId = edge.to
-                local tentative = best + edge.cost
-                local old = gScore[neighborId]
-                if old == nil or tentative + 0.0000001 < old then
-                    local h = heuristic(neighborId)
-                    if h == nil then
-                        return result("InvalidGraph", "InvalidHeuristic", {
-                            expanded = expanded, discovered = discovered
-                        })
-                    end
-                    cameFrom[neighborId] = current.id
-                    cameByEdge[neighborId] = edge
-                    gScore[neighborId] = tentative
-                    closed[neighborId] = nil
-                    if old == nil then discovered = discovered + 1 end
-                    heapPush(open, {
-                        id = neighborId, g = tentative, h = h, f = tentative + h
-                    })
-                end
-            end
-        end
-    end
-    return result("NoPath", "GoalUnreachable", {
-        expanded = expanded, discovered = discovered
-    })
-end
-
-local function nearestNode(graph, position)
-    local bestId, bestDistance = nil, math.huge
-    local id, node
-    for id, node in pairs(graph.nodes) do
-        local distance = positionDistance(node, position)
-        if distance < bestDistance then
-            bestDistance = distance
-            bestId = id
-        end
-    end
-    return bestId, bestDistance
-end
-
-local function reachableComponent(graph, startId)
-    local queue = { startId }
-    local head = 1
-    local visited = { [startId] = true }
-    local selected = startId
-    local selectedDistance = 0
-    local origin = graph.nodes[startId]
-    while head <= #queue do
-        local id = queue[head]
-        head = head + 1
-        local node = graph.nodes[id]
-        local distance = positionDistance(origin, node)
-        if distance > selectedDistance then
-            selectedDistance = distance
-            selected = id
-        end
-        local outgoing = graph.edges[id] or {}
-        local i
-        for i = 1, #outgoing do
-            local nextId = outgoing[i].to
-            if graph.nodes[nextId] and not visited[nextId] then
-                visited[nextId] = true
-                queue[#queue + 1] = nextId
-            end
-        end
-    end
-    return selected, #queue, selectedDistance
-end
-
--- Evaluate every directed component and retain precise reasons when a nearby
--- component cannot be connected to the player's measured ground surface.
-local function selectReachableEndpoints(graph, playerPosition, maxStartDistance, canStart)
-    local best = nil
-    local diagnostics = {
-        candidateComponents = 0, tested = 0, accepted = 0,
-        rejectedByReason = {}, nearestCandidate = nil,
-        nearestCandidateDistance = math.huge, nearestCandidateReason = nil,
-        nearestCandidatePartName = nil, nearestCandidatePartClass = nil,
-        nearestCandidateVerticalDelta = nil, nearestCandidateHorizontalDistance = nil,
-    }
-    local id
-    for id in pairs(graph.nodes) do
-        local goalId, count, span = reachableComponent(graph, id)
-        local distance = positionDistance(graph.nodes[id], playerPosition)
-        if count >= 2 and span >= 1.5 and distance <= (maxStartDistance or 16) then
-            diagnostics.candidateComponents = diagnostics.candidateComponents + 1
-            diagnostics.tested = diagnostics.tested + 1
-            local allowed, metadata = true, nil
-            if canStart then
-                allowed, metadata = canStart(graph.nodes[id])
-            end
-            if allowed == true then
-                diagnostics.accepted = diagnostics.accepted + 1
-                local candidate = {
-                    startId = id, goalId = goalId, count = count,
-                    span = span, distance = distance
-                }
-                if not best
-                    or candidate.count > best.count
-                    or (candidate.count == best.count and candidate.span > best.span + 0.001)
-                    or (candidate.count == best.count and math.abs(candidate.span - best.span) <= 0.001
-                        and candidate.distance < best.distance) then
-                    best = candidate
-                end
-            else
-                local reason = type(metadata) == "table" and metadata.reason or "DIRECT_APPROACH_REJECTED"
-                diagnostics.rejectedByReason[reason] = (diagnostics.rejectedByReason[reason] or 0) + 1
-                if distance < diagnostics.nearestCandidateDistance then
-                    diagnostics.nearestCandidate = id
-                    diagnostics.nearestCandidateDistance = distance
-                    diagnostics.nearestCandidateReason = reason
-                    diagnostics.nearestCandidatePartName = type(metadata) == "table" and metadata.partName or nil
-                    diagnostics.nearestCandidatePartClass = type(metadata) == "table" and metadata.partClass or nil
-                    diagnostics.nearestCandidateVerticalDelta = type(metadata) == "table" and metadata.verticalDelta or nil
-                    diagnostics.nearestCandidateHorizontalDistance = type(metadata) == "table" and metadata.horizontalDistance or nil
-                end
-            end
-        end
-    end
-    return best, diagnostics
-end
-
-local function diagnoseNearbyConnectivity(graph, playerPosition, radius)
-    local nearby = 0
-    local withOutgoing = 0
-    local routable = 0
-    local nearestId, nearestDistance = nil, math.huge
-    local nearestOutgoing = 0
-    local bestReachable, bestSpan = 0, 0
-    local id, node
-    for id, node in pairs(graph.nodes) do
-        local distance = positionDistance(node, playerPosition)
-        local outgoing = graph.edges[id] or {}
-        if distance < nearestDistance then
-            nearestId, nearestDistance = id, distance
-            nearestOutgoing = #outgoing
-        end
-        if distance <= radius then
-            nearby = nearby + 1
-            if #outgoing > 0 then withOutgoing = withOutgoing + 1 end
-            local _, count, span = reachableComponent(graph, id)
-            if count >= 2 and span >= 1.5 then routable = routable + 1 end
-            if count > bestReachable then
-                bestReachable, bestSpan = count, span
-            elseif count == bestReachable and span > bestSpan then
-                bestSpan = span
-            end
-        end
-    end
-    return {
-        nearby = nearby, withOutgoing = withOutgoing, routable = routable,
-        nearestId = nearestId, nearestDistance = nearestDistance,
-        nearestOutgoing = nearestOutgoing,
-        bestReachable = bestReachable, bestSpan = bestSpan,
-    }
-end
-
-local function drawRoute(graph, route, folderName)
-    local folder = workspace:FindFirstChild(folderName)
-    if not folder then
-        folder = Instance.new("Folder")
-        folder.Name = folderName
-        folder.Parent = workspace
-    end
-    local i
-    for i = 1, #route.positions do
-        local p = route.positions[i]
-        local marker = Instance.new("Part")
-        marker.Name = "AStarRouteNode_" .. tostring(i)
-        marker.Shape = Enum.PartType.Ball
-        marker.Size = Vector3.new(1.15, 1.15, 1.15)
-        marker.Position = Vector3.new(p.x, p.y, p.z)
-        marker.Anchored = true
-        marker.CanCollide = false
-        marker.Material = Enum.Material.Neon
-        marker.Color = Color3.fromRGB(255, 210, 55)
-        marker.Parent = folder
-    end
-    for i = 1, #route.edges do
-        local a = route.positions[i]
-        local b = route.positions[i + 1]
-        local delta = Vector3.new(b.x - a.x, b.y - a.y, b.z - a.z)
-        local length = delta.Magnitude
-        if length > 0.05 then
-            local beam = Instance.new("Part")
-            beam.Name = "AStarRouteEdge_" .. tostring(i)
-            beam.Anchored = true
-            beam.CanCollide = false
-            beam.Material = Enum.Material.Neon
-            beam.Color = Color3.fromRGB(255, 170, 30)
-            beam.Size = Vector3.new(0.22, 0.22, length)
-            beam.CFrame = CFrame.new(
-                Vector3.new(a.x, a.y, a.z), Vector3.new(b.x, b.y, b.z)
-            ) * CFrame.new(0, 0, -length / 2)
-            beam.Parent = folder
-        end
-    end
-    return folder
-end
-
---[[
-FIX42-C MOVEMENT CONTROLLER
-Executes a validated A* route through Roblox Humanoid movement.
-It does not use PathfindingService. Every transition is monitored and can abort.
-]]
-local MovementController = {}
-MovementController.__index = MovementController
-
-local function movementDistance(a, b)
-    return (a - b).Magnitude
-end
-
-local function surfaceToVector(surface)
-    return Vector3.new(surface.x, surface.y, surface.z)
-end
-
-function MovementController.new(player, graph, route, world, graphConfig, options)
-    options = options or {}
-    return setmetatable({
-        player = player,
-        graph = graph,
-        route = route,
-        world = world,
-        graphConfig = graphConfig,
-        options = {
-            arrivalHorizontal = options.arrivalHorizontal or 2.8,
-            arrivalVertical = options.arrivalVertical or 4.5,
-            progressEpsilon = options.progressEpsilon or 0.15,
-            stuckSeconds = options.stuckSeconds or 2.5,
-            maxEdgeSeconds = options.maxEdgeSeconds or 15,
-            maxTotalSeconds = options.maxTotalSeconds or 100,
-            countdownSeconds = options.countdownSeconds or 3,
-        },
-        stopped = false,
-        reason = nil,
-    }, MovementController)
-end
-
-function MovementController:stop(reason)
-    self.stopped = true
-    if self.stopConnection then
-        pcall(function() self.stopConnection:Disconnect() end)
-        self.stopConnection = nil
-    end
-    self.reason = reason or "Stopped"
-    local character = self.player and self.player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if humanoid then
-        pcall(function() humanoid:MoveTo(character.HumanoidRootPart.Position) end)
-        pcall(function() humanoid:Move(Vector3.new(0, 0, 0), false) end)
-    end
-end
-
-function MovementController:_getLiveCharacter()
-    local character = self.player and self.player.Character
-    if not character then return nil, nil, nil, "CharacterUnavailable" end
-    if self.initialCharacter and character ~= self.initialCharacter then
-        return nil, nil, nil, "CharacterChanged"
-    end
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    local root = character:FindFirstChild("HumanoidRootPart")
-    if not humanoid or not root then return nil, nil, nil, "CharacterPartsUnavailable" end
-    if humanoid.Health <= 0 then return nil, nil, nil, "CharacterDead" end
-    return character, humanoid, root, nil
-end
-
-function MovementController:_targetRootPosition(surface, humanoid, root)
-    local rootOffset = humanoid.HipHeight + root.Size.Y * 0.5
-    return surfaceToVector(surface) + Vector3.new(0, rootOffset, 0)
-end
-
-function MovementController:_isArrived(root, targetRoot)
-    local delta = root.Position - targetRoot
-    local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
-    return horizontal <= self.options.arrivalHorizontal
-        and math.abs(delta.Y) <= self.options.arrivalVertical,
-        horizontal, math.abs(delta.Y)
-end
-
-function MovementController:_executeEdge(edgeIndex, fromSurface, toSurface, edge, startedAt)
-    local character, humanoid, root, characterError = self:_getLiveCharacter()
-    if characterError then return false, characterError end
-    if self.player.Character ~= character then return false, "CharacterChanged" end
-
-    local allowed, metadata = self.world:canTraverse(
-        fromSurface, toSurface, edge.kind, self.graphConfig
-    )
-    if not allowed then
-        local detail = metadata and metadata.reason or "UNSPECIFIED"
-        warn("[Fix42-C] EDGE " .. tostring(edgeIndex) .. " REVALIDATION FAILED reason=" .. tostring(detail)
-            .. " part=" .. tostring(metadata and metadata.partName or "nil")
-            .. " class=" .. tostring(metadata and metadata.partClass or "nil"))
-        return false, "TransitionNoLongerValid:" .. tostring(detail)
-            .. ":part=" .. tostring(metadata and metadata.partName or "nil")
-    end
-
-    local targetRoot = self:_targetRootPosition(toSurface, humanoid, root)
-    local targetPosition = surfaceToVector(toSurface)
-    local distance = movementDistance(root.Position, targetRoot)
-    local timeout = math.min(self.options.maxEdgeSeconds,
-        math.max(5, distance / math.max(humanoid.WalkSpeed, 8) + 4))
-    local started = os.clock()
-    local lastProgress = started
-    local bestDistance = distance
-    local sawAirborne = false
-    local sawClimbing = false
-
-    print("[Fix42-C] EDGE " .. tostring(edgeIndex) .. " " .. tostring(edge.kind)
-        .. " distance=" .. tostring(math.floor(distance * 100) / 100))
-
-    if edge.kind == "JUMP" then
-        humanoid.Jump = true
-        humanoid:MoveTo(targetRoot)
-    elseif edge.kind == "CLIMB" then
-        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Climbing) end)
-    else
-        humanoid:MoveTo(targetRoot)
-    end
-
-    while os.clock() - started < timeout do
-        game:GetService("RunService").Heartbeat:Wait()
-        character, humanoid, root, characterError = self:_getLiveCharacter()
-        if characterError then return false, characterError end
-        if self.player.Character ~= character then return false, "CharacterChanged" end
-        if self.stopped then return false, self.reason or "Stopped" end
-        if os.clock() - startedAt > self.options.maxTotalSeconds then
-            return false, "TotalMovementTimeout"
-        end
-
-        local state = humanoid:GetState()
-        if state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping then
-            sawAirborne = true
-        elseif state == Enum.HumanoidStateType.Climbing then
-            sawClimbing = true
-        end
-
-        if edge.kind == "CLIMB" then
-            pcall(function()
-                humanoid:Move(Vector3.new(0, 1, 0), false)
-            end)
-        end
-
-        local arrived, horizontal, vertical = self:_isArrived(root, targetRoot)
-        if arrived then
-            if edge.kind == "JUMP" and not sawAirborne then
-                return false, "JumpStateNotObserved"
-            end
-            if edge.kind == "JUMP" and state == Enum.HumanoidStateType.Freefall then
-                return false, "JumpLandingNotConfirmed"
-            end
-            if edge.kind == "CLIMB" and not sawClimbing then
-                return false, "ClimbStateNotObserved"
-            end
-            if edge.kind == "FALL" and targetPosition.Y >= fromSurface.y then
-                return false, "InvalidFallDirection"
-            end
-            if edge.kind == "FALL" and state == Enum.HumanoidStateType.Freefall then
-                return false, "FallLandingNotConfirmed"
-            end
-            return true, {
-                elapsed = os.clock() - started,
-                horizontalError = horizontal,
-                verticalError = vertical,
-                sawAirborne = sawAirborne,
-                sawClimbing = sawClimbing,
-            }
-        end
-
-        local currentDistance = movementDistance(root.Position, targetRoot)
-        if currentDistance + self.options.progressEpsilon < bestDistance then
-            bestDistance = currentDistance
-            lastProgress = os.clock()
-        end
-        if os.clock() - lastProgress > self.options.stuckSeconds then
-            return false, "NoMovementProgress"
-        end
-    end
-
-    return false, "EdgeTimeout"
-end
-
-function MovementController:run()
-    local character, humanoid, root, characterError = self:_getLiveCharacter()
-    if characterError then return false, characterError end
-    if type(self.route) ~= "table" or self.route.status ~= "Success"
-        or #self.route.nodeIds < 2 or #self.route.edges ~= #self.route.nodeIds - 1 then
-        return false, "InvalidRoute"
-    end
-
-    self.initialCharacter = character
-    local initialRootPosition = root.Position
-    local runStarted = os.clock()
-    print("[Fix42-C] MOVEMENT STARTING IN " .. tostring(self.options.countdownSeconds) .. " SECONDS")
-    local countdown = self.options.countdownSeconds
-    while countdown > 0 do
-        if self.stopped then return false, self.reason or "Stopped" end
-        wait(1)
-        countdown = countdown - 1
-    end
-
-    character, humanoid, root, characterError = self:_getLiveCharacter()
-    if characterError then return false, characterError end
-    if movementDistance(root.Position, initialRootPosition) > 4 then
-        return false, "PlayerMovedDuringCountdown"
-    end
-
-    -- Find the actual floor beneath the player. Skip decorative/non-collidable
-    -- ray hits and continue probing; FlowerTop remains excluded by the adapter.
-    local floorHit, groundDiagnostic = self.world:findWalkableGround(root.Position, {
-        minNormalY = self.graphConfig.minNormalY or 0.70,
-        maxGroundGap = 8,
-    })
-    if not floorHit then
-        warn("[Fix42-C] groundProbe=" .. tostring(groundDiagnostic))
-        return false, "PlayerGroundNotFound:" .. tostring(groundDiagnostic)
-    end
-    print("[Fix42-C] groundProbe=Valid part=" .. tostring(groundDiagnostic.partName)
-        .. " normalY=" .. tostring(groundDiagnostic.normalY)
-        .. " gap=" .. tostring(groundDiagnostic.verticalGap)
-        .. " hits=" .. tostring(groundDiagnostic.attempts))
-    local playerSurface = {
-        x = floorHit.Position.X, y = floorHit.Position.Y, z = floorHit.Position.Z,
-        nx = floorHit.Normal.X, ny = floorHit.Normal.Y, nz = floorHit.Normal.Z,
-        clear = true, flowerTop = false, instanceName = floorHit.Instance.Name,
-    }
-    local firstSurface = self.graph.nodes[self.route.nodeIds[1]]
-    if not firstSurface then return false, "RouteStartNodeMissing" end
-
-    local approachAllowed = self.world:canTraverse(
-        playerSurface, firstSurface, "WALK", self.graphConfig
-    )
-    if not approachAllowed then
-        return false, "PlayerToRouteStartNotDirectlyTraversable"
-    end
-
-    -- Mobile-friendly emergency stop command: type !sfstop in chat.
-    pcall(function()
-        self.stopConnection = self.player.Chatted:Connect(function(message)
-            if string.lower(tostring(message)) == "!sfstop" then
-                self:stop("UserStopCommand")
-            end
-        end)
-    end)
-
-    local approachEdge = { kind = "WALK" }
-    local approachOk, approachResult = self:_executeEdge(
-        0, playerSurface, firstSurface, approachEdge, runStarted
-    )
-    if not approachOk then
-        self:stop(approachResult)
-        return false, "ApproachFailed:" .. tostring(approachResult)
-    end
-    print("[Fix42-C] ROUTE START REACHED")
-
-    local i
-    for i = 1, #self.route.edges do
-        local fromSurface = self.graph.nodes[self.route.nodeIds[i]]
-        local toSurface = self.graph.nodes[self.route.nodeIds[i + 1]]
-        local ok, result = self:_executeEdge(i, fromSurface, toSurface,
-            self.route.edges[i], runStarted)
-        if not ok then
-            self:stop(result)
-            return false, "Edge" .. tostring(i) .. "Failed:" .. tostring(result)
-        end
-        print("[Fix42-C] EDGE " .. tostring(i) .. " VERIFIED elapsed="
-            .. tostring(math.floor(result.elapsed * 100) / 100))
-    end
-
-    local finalCharacter, finalHumanoid, finalRoot, finalError = self:_getLiveCharacter()
-    if finalError then return false, finalError end
-    pcall(function() finalHumanoid:MoveTo(finalRoot.Position) end)
-    if self.stopConnection then
-        pcall(function() self.stopConnection:Disconnect() end)
-        self.stopConnection = nil
-    end
-    print("[Fix42-C] ROUTE COMPLETE; all transitions reached and verified")
-    return true, {
-        elapsed = os.clock() - runStarted,
-        routeNodes = #self.route.nodeIds,
-        routeEdges = #self.route.edges,
-    }
-end
-
--- Touch-friendly visual console. Executor clipboard APIs are optional:
--- setclipboard/getclipboard are used when available; otherwise the PASTE button
--- focuses the editable input so Android's native paste action can be used.
-local rerunScript = nil
-
-local function createVisualConsole(player)
-    local nativePrint, nativeWarn = print, warn
-    local logLines = {}
-    local maxLogLines = 350
-    local consoleGui = nil
-    local outputLabel = nil
-    local outputScroll = nil
-    local inputBox = nil
-    local statusLabel = nil
-    local appendLog
-
-    local function safeClipboardWrite(value)
-        if type(setclipboard) == "function" then
-            local ok, err = pcall(setclipboard, value)
-            return ok, err
-        end
-        return false, "setclipboard unavailable"
-    end
-
-    local function safeClipboardRead()
-        if type(getclipboard) == "function" then
-            local ok, value = pcall(getclipboard)
-            if ok and type(value) == "string" then return true, value end
-            return false, value
-        end
-        return false, "getclipboard unavailable"
-    end
-
-    appendLog = function(message)
-        local line = tostring(message)
-        logLines[#logLines + 1] = line
-        while #logLines > maxLogLines do table.remove(logLines, 1) end
-        if outputLabel and outputScroll then
-            outputLabel.Text = table.concat(logLines, "\n")
-            task.defer(function()
-                if outputLabel and outputScroll then
-                    local bounds = outputLabel.TextBounds
-                    outputLabel.Size = UDim2.new(1, -8, 0, math.max(bounds.Y + 10, 30))
-                    outputScroll.CanvasSize = UDim2.new(0, 0, 0, outputLabel.AbsoluteSize.Y + 8)
-                    outputScroll.CanvasPosition = Vector2.new(0, math.max(0, outputScroll.AbsoluteCanvasSize.Y - outputScroll.AbsoluteWindowSize.Y))
-                end
-            end)
-        end
-    end
-
-    local ok, err = pcall(function()
-        local playerGui = player:WaitForChild("PlayerGui", 10)
-        if not playerGui then error("PlayerGuiUnavailable") end
-        local previous = playerGui:FindFirstChild("SproutFinderVisualConsole")
-        if previous then previous:Destroy() end
-
-        consoleGui = Instance.new("ScreenGui")
-        consoleGui.Name = "SproutFinderVisualConsole"
-        consoleGui.ResetOnSpawn = false
-        consoleGui.IgnoreGuiInset = true
-        consoleGui.DisplayOrder = 9998
-
-        local panel = Instance.new("Frame")
-        panel.Name = "ConsolePanel"
-        panel.AnchorPoint = Vector2.new(0, 1)
-        panel.Position = UDim2.new(0, 10, 1, -10)
-        panel.Size = UDim2.new(0.72, 0, 0, 238)
-        panel.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
-        panel.BackgroundTransparency = 0.08
-        panel.BorderSizePixel = 0
-        panel.Parent = consoleGui
-
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(0, 8)
-        corner.Parent = panel
-
-        local reopenButton = Instance.new("TextButton")
-        reopenButton.Name = "ReopenConsoleButton"
-        reopenButton.AnchorPoint = Vector2.new(0, 1)
-        reopenButton.Position = UDim2.new(0, 10, 1, -10)
-        reopenButton.Size = UDim2.new(0, 112, 0, 32)
-        reopenButton.BackgroundColor3 = Color3.fromRGB(35, 75, 115)
-        reopenButton.BorderSizePixel = 0
-        reopenButton.Font = Enum.Font.GothamBold
-        reopenButton.Text = "OPEN CONSOLE"
-        reopenButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-        reopenButton.TextSize = 11
-        reopenButton.Visible = false
-        reopenButton.Parent = consoleGui
-        local reopenCorner = Instance.new("UICorner")
-        reopenCorner.CornerRadius = UDim.new(0, 7)
-        reopenCorner.Parent = reopenButton
-
-        local title = Instance.new("TextLabel")
-        title.BackgroundTransparency = 1
-        title.Position = UDim2.new(0, 8, 0, 4)
-        title.Size = UDim2.new(1, -16, 0, 22)
-        title.Font = Enum.Font.GothamBold
-        title.Text = "SPROUTFINDER VISUAL CONSOLE"
-        title.TextColor3 = Color3.fromRGB(235, 240, 248)
-        title.TextSize = 12
-        title.TextXAlignment = Enum.TextXAlignment.Left
-        title.Size = UDim2.new(1, -54, 0, 22)
-        title.Parent = panel
-
-        local closeButton = Instance.new("TextButton")
-        closeButton.Name = "CloseConsoleButton"
-        closeButton.AnchorPoint = Vector2.new(1, 0)
-        closeButton.Position = UDim2.new(1, -7, 0, 4)
-        closeButton.Size = UDim2.new(0, 38, 0, 22)
-        closeButton.BackgroundColor3 = Color3.fromRGB(130, 55, 55)
-        closeButton.BorderSizePixel = 0
-        closeButton.Font = Enum.Font.GothamBold
-        closeButton.Text = "X"
-        closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-        closeButton.TextSize = 12
-        closeButton.Parent = panel
-        closeButton.Activated:Connect(function()
-            panel.Visible = false
-            reopenButton.Visible = true
-        end)
-        reopenButton.Activated:Connect(function()
-            panel.Visible = true
-            reopenButton.Visible = false
-        end)
-
-        outputScroll = Instance.new("ScrollingFrame")
-        outputScroll.Name = "Output"
-        outputScroll.Position = UDim2.new(0, 8, 0, 30)
-        outputScroll.Size = UDim2.new(1, -16, 1, -92)
-        outputScroll.BackgroundColor3 = Color3.fromRGB(7, 9, 13)
-        outputScroll.BackgroundTransparency = 0.05
-        outputScroll.BorderSizePixel = 0
-        outputScroll.ScrollBarThickness = 5
-        outputScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-        outputScroll.Parent = panel
-
-        outputLabel = Instance.new("TextLabel")
-        outputLabel.Name = "LogText"
-        outputLabel.BackgroundTransparency = 1
-        outputLabel.Position = UDim2.new(0, 4, 0, 4)
-        outputLabel.Size = UDim2.new(1, -8, 0, 30)
-        outputLabel.Font = Enum.Font.Code
-        outputLabel.Text = "SproutFinder console ready.\n"
-        outputLabel.TextColor3 = Color3.fromRGB(210, 225, 240)
-        outputLabel.TextSize = 11
-        outputLabel.TextWrapped = true
-        outputLabel.TextXAlignment = Enum.TextXAlignment.Left
-        outputLabel.TextYAlignment = Enum.TextYAlignment.Top
-        outputLabel.Parent = outputScroll
-
-        inputBox = Instance.new("TextBox")
-        inputBox.Name = "PasteInput"
-        inputBox.Position = UDim2.new(0, 8, 1, -56)
-        inputBox.Size = UDim2.new(1, -16, 0, 24)
-        inputBox.BackgroundColor3 = Color3.fromRGB(35, 40, 50)
-        inputBox.BorderSizePixel = 0
-        inputBox.ClearTextOnFocus = false
-        inputBox.Font = Enum.Font.Code
-        inputBox.PlaceholderText = "Paste text here (or tap PASTE)"
-        inputBox.Text = ""
-        inputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-        inputBox.TextSize = 11
-        inputBox.TextXAlignment = Enum.TextXAlignment.Left
-        inputBox.Parent = panel
-
-        local function makeButton(name, text, xScale, widthScale, callback)
-            local button = Instance.new("TextButton")
-            button.Name = name
-            button.Position = UDim2.new(xScale, 8, 1, -27)
-            button.Size = UDim2.new(widthScale, -10, 0, 22)
-            button.BackgroundColor3 = Color3.fromRGB(55, 75, 100)
-            button.BorderSizePixel = 0
-            button.Font = Enum.Font.GothamBold
-            button.Text = text
-            button.TextColor3 = Color3.fromRGB(255, 255, 255)
-            button.TextSize = 10
-            button.Parent = panel
-            button.Activated:Connect(callback)
-            return button
-        end
-
-        statusLabel = Instance.new("TextLabel")
-        statusLabel.BackgroundTransparency = 1
-        statusLabel.Position = UDim2.new(0, 8, 1, -76)
-        statusLabel.Size = UDim2.new(1, -16, 0, 16)
-        statusLabel.Font = Enum.Font.Gotham
-        statusLabel.Text = "Ready"
-        statusLabel.TextColor3 = Color3.fromRGB(165, 190, 215)
-        statusLabel.TextSize = 9
-        statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-        statusLabel.Parent = panel
-
-        makeButton("CopyButton", "COPY", 0, 0.19, function()
-            local fullText = table.concat(logLines, "\n")
-            local copied, copyError = safeClipboardWrite(fullText)
-            if not copied and inputBox then
-                inputBox.Text = fullText
-                inputBox:CaptureFocus()
-            end
-            if statusLabel then
-                statusLabel.Text = copied and "Console copied to clipboard"
-                    or "Clipboard API unavailable: select text in input to copy"
-            end
-        end)
-        makeButton("PasteButton", "PASTE", 0.20, 0.19, function()
-            local pasted, value = safeClipboardRead()
-            if pasted then
-                inputBox.Text = value
-                if statusLabel then statusLabel.Text = "Clipboard loaded into input" end
-            else
-                if statusLabel then statusLabel.Text = "Tap input, then use Android Paste" end
-                inputBox:CaptureFocus()
-            end
-        end)
-        makeButton("AddButton", "ADD", 0.40, 0.19, function()
-            if inputBox.Text ~= "" then
-                appendLog("[PASTED INPUT] " .. inputBox.Text)
-                inputBox.Text = ""
-                if statusLabel then statusLabel.Text = "Input added to console" end
-            end
-        end)
-        makeButton("ClearButton", "CLEAR", 0.60, 0.19, function()
-            logLines = {}
-            if outputLabel then outputLabel.Text = "Console cleared." end
-            if statusLabel then statusLabel.Text = "Console cleared" end
-        end)
-
-        makeButton("RunAgainButton", "RUN AGAIN", 0.80, 0.19, function()
-            if rerunScript then
-                local started, reason = rerunScript()
-                if statusLabel then
-                    statusLabel.Text = started and "Starting a fresh test run..." or tostring(reason or "Test already running")
-                end
-            else
-                if statusLabel then statusLabel.Text = "Run control is not ready" end
-            end
-        end)
-
-        consoleGui.Parent = playerGui
-    end)
-
-    if not ok then
-        nativeWarn("[Fix42-C] VISUAL CONSOLE ERROR=" .. tostring(err))
-    end
-
-    local function joinArgs(...)
-        local values = {}
-        for i = 1, select("#", ...) do values[i] = tostring(select(i, ...)) end
-        return table.concat(values, " ")
-    end
-    print = function(...)
-        local message = joinArgs(...)
-        appendLog(message)
-        nativePrint(message)
-    end
-    warn = function(...)
-        local message = joinArgs(...)
-        appendLog("[WARN] " .. message)
-        nativeWarn(message)
-    end
-    appendLog("[Fix42-C] Visual console initialized. Open/Close/Run Again/Copy/Paste/Clear/Add controls ready.")
-end
-
--- Persistent, visible in-game build identifier. This is intentionally present
--- in every test build so the active version is unambiguous on mobile.
-local FIX42C_BUILD_VERSION = "Fix42-C v12"
-local function createVersionLabel(player)
-    local ok, err = pcall(function()
-        local playerGui = player:WaitForChild("PlayerGui", 10)
-        if not playerGui then error("PlayerGuiUnavailable") end
-        local previous = playerGui:FindFirstChild("SproutFinderVersionLabel")
-        if previous then previous:Destroy() end
-
-        local screen = Instance.new("ScreenGui")
-        screen.Name = "SproutFinderVersionLabel"
-        screen.ResetOnSpawn = false
-        screen.IgnoreGuiInset = true
-        screen.DisplayOrder = 10000
-
-        local label = Instance.new("TextLabel")
-        label.Name = "BuildVersion"
-        label.AnchorPoint = Vector2.new(1, 0.5)
-        label.Position = UDim2.new(1, -12, 0.5, 0)
-        label.Size = UDim2.new(0, 230, 0, 34)
-        label.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
-        label.BackgroundTransparency = 0.18
-        label.BorderSizePixel = 0
-        label.Text = "SPROUTFINDER  |  " .. FIX42C_BUILD_VERSION
-        label.TextColor3 = Color3.fromRGB(255, 255, 255)
-        label.TextSize = 13
-        label.Font = Enum.Font.GothamSemibold
-        label.TextXAlignment = Enum.TextXAlignment.Center
-        label.Parent = screen
-        screen.Parent = playerGui
-    end)
-    if not ok then
-        warn("[Fix42-C] VERSION LABEL ERROR=" .. tostring(err))
-    else
-        print("[Fix42-C] VERSION LABEL=SPROUTFINDER " .. FIX42C_BUILD_VERSION)
-    end
-end
-
--- Create persistent UI once. RUN AGAIN reuses this console and version label.
-local player = game:GetService("Players").LocalPlayer
-if player then createVisualConsole(player) end
-if player then createVersionLabel(player) end
-
--- Build graph, calculate a route, then execute it with monitored Humanoid movement.
--- RUN AGAIN restarts this complete test without recreating the console or version label.
-local runInProgress = false
-rerunScript = function()
-    if runInProgress then
-        return false, "A test run is already active"
-    end
-    runInProgress = true
-    task.spawn(function()
-        local ok, err = pcall(function()
-            -- Run only one copy of this test at a time; overlapping executions produce mixed diagnostics and competing movement commands.
-            print("[Fix42-C] BUILD VERSION=" .. FIX42C_BUILD_VERSION)
-            local character = player and player.Character
-            local root = character and character:FindFirstChild("HumanoidRootPart")
-            if not root then
-                warn("[Fix42-C] FAILED: LocalPlayer HumanoidRootPart unavailable")
-            else
-                local center = root.Position
-                local result, runError = HarnessModule.run(GraphModule, AdapterModule, {
-                    radius = 32,
-                    cellSize = 8,
-                    workBudget = 6,
-                    maxRayLayers = 8,
-                    maxVisualNodes = 250,
-                    maxVisualEdges = 350,
-                    visualize = true,
-                    folderName = "SproutFinder_Fix42C_Graph",
-                    keepAdapter = true,
-                    onComplete = function(report)
-                        print("[Fix42-C] GRAPH COMPLETE")
-                        print("[Fix42-C] graphValid=" .. tostring(report.valid))
-                        print("[Fix42-C] nodes=" .. tostring(report.status.nodeCount))
-                        print("[Fix42-C] transitions=" .. tostring(report.status.stats.acceptedTransitions))
-                        print("[Fix42-C] candidateTransitions=" .. tostring(report.status.stats.candidateTransitions))
-                        print("[Fix42-C] rejectedTransitions=" .. tostring(report.status.stats.rejectedTransitions))
-                        print("[Fix42-C] adapterErrors=" .. tostring(report.status.stats.adapterErrors))
-                        local rejectionReasons = report.status.stats.rejectedTransitionsByReason or {}
-                        for reason, count in pairs(rejectionReasons) do
-                            print("[Fix42-C] transitionReject " .. tostring(reason) .. "=" .. tostring(count))
-                        end
-                        local rejectionParts = report.status.stats.rejectedTransitionsByPart or {}
-                        for partName, count in pairs(rejectionParts) do
-                            print("[Fix42-C] transitionRejectPart " .. tostring(partName) .. "=" .. tostring(count))
-                        end
-                        local candidateKinds = report.status.stats.transitionCandidatesByKind or {}
-                        for kind, count in pairs(candidateKinds) do
-                            print("[Fix42-C] transitionCandidates " .. tostring(kind) .. "=" .. tostring(count))
-                        end
-                        local acceptedKinds = report.status.stats.acceptedTransitionsByKind or {}
-                        for kind, count in pairs(acceptedKinds) do
-                            print("[Fix42-C] transitionAccepted " .. tostring(kind) .. "=" .. tostring(count))
-                        end
-                        print("[Fix42-C] FlowerTop tracked=" .. tostring(report.adapterDiagnostics.flowerTopTracked))
-                        print("[Fix42-C] climbChecks=" .. tostring(report.status.stats.climbChecks or 0))
-                        print("[Fix42-C] climbLinksFound=" .. tostring(report.status.stats.climbLinksFound or 0))
-                        print("[Fix42-C] climbDetectionErrors=" .. tostring(report.status.stats.climbDetectionErrors or 0))
-                        print("[Fix42-C] climbCandidatesRejectedByRange=" .. tostring(report.status.stats.climbCandidatesRejectedByRange or 0))
-                        local climbScan = report.adapterDiagnostics.nearbyClimbables or {}
-                        print("[Fix42-C] climbScanOk=" .. tostring(climbScan.scanOk))
-                        print("[Fix42-C] climbScanParts=" .. tostring(climbScan.scannedParts or 0))
-                        print("[Fix42-C] nearbyClimbables=" .. tostring(climbScan.climbableCount or 0))
-                        print("[Fix42-C] nearbyTrussParts=" .. tostring(climbScan.trussParts or 0))
-                        print("[Fix42-C] nearbyLadderSurfaces=" .. tostring(climbScan.ladderSurfaces or 0))
-                        print("[Fix42-C] nearbyClimbableAttributes=" .. tostring(climbScan.climbableAttributes or 0))
-                        print("[Fix42-C] nearbyLadderNamedParts=" .. tostring(climbScan.ladderNamedParts or 0))
-                        print("[Fix42-C] nearbyStructuralCandidates=" .. tostring(climbScan.structuralCandidateCount or 0))
-                        local structuralCandidates = climbScan.structuralCandidates or {}
-                        for i = 1, #structuralCandidates do
-                            print("[Fix42-C] structuralCandidate " .. tostring(structuralCandidates[i]))
-                        end
-                        local climbExamples = climbScan.examples or {}
-                        for i = 1, #climbExamples do
-                            print("[Fix42-C] climbObject " .. tostring(climbExamples[i]))
-                        end
-                    end
-                })
-            
-                if not result then
-                    warn("[Fix42-C] GRAPH BUILD FAILED: " .. tostring(runError))
-                elseif not result.valid then
-                    warn("[Fix42-C] MOVEMENT NOT STARTED: graph validation failed")
-                    result.world:destroy()
-                else
-                    local graph = result.graph
-                    local liveCharacter = player.Character
-                    local liveRoot = liveCharacter and liveCharacter:FindFirstChild("HumanoidRootPart")
-                    local currentPosition = liveRoot and liveRoot.Position or center
-                    local startPosition = { x = currentPosition.X, y = currentPosition.Y, z = currentPosition.Z }
-                    local nearestId, nearestDistance = nearestNode(graph, startPosition)
-                    local startGroundHit, startGroundDiagnostic = result.world:findWalkableGround(currentPosition, {
-                        minNormalY = result.graphConfig.minNormalY or 0.70,
-                        maxGroundGap = 8,
-                    })
-                    local playerSurface = nil
-                    if startGroundHit then
-                        playerSurface = {
-                            x = startGroundHit.Position.X, y = startGroundHit.Position.Y, z = startGroundHit.Position.Z,
-                            nx = startGroundHit.Normal.X, ny = startGroundHit.Normal.Y, nz = startGroundHit.Normal.Z,
-                            clear = true, flowerTop = false, instanceName = startGroundHit.Instance.Name,
-                        }
-                        print("[Fix42-C] initialGround=Valid part=" .. tostring(startGroundDiagnostic.partName)
-                            .. " gap=" .. tostring(startGroundDiagnostic.verticalGap)
-                            .. " skippedHits=" .. tostring(startGroundDiagnostic.skippedHits))
-                    else
-                        warn("[Fix42-C] initialGround=Invalid reason=" .. tostring(startGroundDiagnostic))
-                    end
-                    local endpoints = nil
-                    local endpointDiagnostics = nil
-                    local endpointError = nil
-                    local endpointStarted = os.clock()
-                    print("[Fix42-C] ENDPOINT SELECTION START")
-                    if playerSurface then
-                        local endpointOk, endpointResult, endpointReport = pcall(function()
-                            return selectReachableEndpoints(graph, startPosition, 16, function(node)
-                                local allowed, metadata = result.world:canTraverse(playerSurface, node, "WALK", result.graphConfig)
-                                return allowed == true, metadata
-                            end)
-                        end)
-                        if endpointOk then
-                            endpoints = endpointResult
-                            endpointDiagnostics = endpointReport
-                        else
-                            endpointError = tostring(endpointResult)
-                        end
-                    else
-                        endpointError = "InitialGroundUnavailable"
-                    end
-                    print("[Fix42-C] ENDPOINT SELECTION COMPLETE elapsed="
-                        .. tostring(math.floor((os.clock() - endpointStarted) * 1000) / 1000)
-                        .. " found=" .. tostring(endpoints ~= nil))
-                    if endpointError then
-                        warn("[Fix42-C] ENDPOINT SELECTION ERROR=" .. endpointError)
-                    end
-                    if endpointDiagnostics then
-                        print("[Fix42-C] endpointCandidates=" .. tostring(endpointDiagnostics.candidateComponents)
-                            .. " tested=" .. tostring(endpointDiagnostics.tested)
-                            .. " accepted=" .. tostring(endpointDiagnostics.accepted))
-                        if endpointDiagnostics.nearestCandidate then
-                            print("[Fix42-C] nearestCandidate=" .. tostring(endpointDiagnostics.nearestCandidate)
-                                .. " distance=" .. tostring(math.floor(endpointDiagnostics.nearestCandidateDistance * 100) / 100)
-                                .. " rejectReason=" .. tostring(endpointDiagnostics.nearestCandidateReason))
-                            print("[Fix42-C] rejectPart=" .. tostring(endpointDiagnostics.nearestCandidatePartName)
-                                .. " class=" .. tostring(endpointDiagnostics.nearestCandidatePartClass)
-                                .. " verticalDelta=" .. tostring(endpointDiagnostics.nearestCandidateVerticalDelta)
-                                .. " horizontalDistance=" .. tostring(endpointDiagnostics.nearestCandidateHorizontalDistance))
-                        end
-                        local reason, count
-                        for reason, count in pairs(endpointDiagnostics.rejectedByReason) do
-                            print("[Fix42-C] endpointReject " .. tostring(reason) .. "=" .. tostring(count))
-                        end
-                    end
-                    if not endpoints then
-                        warn("[Fix42-C] NO ROUTABLE COMPONENT directly reachable within 16 studs")
-                        local diagnosticOk, connectivity = pcall(function()
-                            return diagnoseNearbyConnectivity(graph, startPosition, 16)
-                        end)
-                        if not diagnosticOk then
-                            warn("[Fix42-C] CONNECTIVITY DIAGNOSTIC ERROR=" .. tostring(connectivity))
-                            connectivity = { nearby = 0, withOutgoing = 0, routable = 0,
-                                nearestOutgoing = 0, bestReachable = 0, bestSpan = 0 }
-                        end
-                        print("[Fix42-C] endpointGroundValid=" .. tostring(playerSurface ~= nil))
-                        print("[Fix42-C] nearestNode=" .. tostring(nearestId)
-                            .. " nearestDistance=" .. tostring(math.floor(nearestDistance * 100) / 100))
-                        print("[Fix42-C] nearbyNodes=" .. tostring(connectivity.nearby)
-                            .. " nearbyWithOutgoing=" .. tostring(connectivity.withOutgoing)
-                            .. " nearbyRoutable=" .. tostring(connectivity.routable))
-                        print("[Fix42-C] nearestOutgoing=" .. tostring(connectivity.nearestOutgoing)
-                            .. " bestReachable=" .. tostring(connectivity.bestReachable)
-                            .. " bestSpan=" .. tostring(math.floor(connectivity.bestSpan * 100) / 100))
-                        result.world:destroy()
-                    else
-                        local startId = endpoints.startId
-                        local goalId = endpoints.goalId
-                        local route = AStar.solve(graph, startId, goalId, {
-                            maxExpansions = 12000,
-                            maxRouteNodes = 2048
-                        })
-                        print("[Fix42-C] ASTAR STATUS=" .. tostring(route.status))
-                        print("[Fix42-C] reason=" .. tostring(route.reason))
-                        print("[Fix42-C] selectedStart=" .. tostring(startId)
-                            .. " goal=" .. tostring(goalId))
-                        print("[Fix42-C] selectedStartDistance=" .. tostring(math.floor(endpoints.distance * 100) / 100))
-                        print("[Fix42-C] reachableNodes=" .. tostring(endpoints.count))
-                        print("[Fix42-C] reachableSpan=" .. tostring(math.floor(endpoints.span * 100) / 100))
-                        print("[Fix42-C] expanded=" .. tostring(route.expanded)
-                            .. " discovered=" .. tostring(route.discovered))
-            
-                        if route.status == "Success" then
-                            local kinds = { WALK = 0, SLOPE = 0, JUMP = 0, CLIMB = 0, FALL = 0 }
-                            local i
-                            for i = 1, #route.edges do
-                                local kind = route.edges[i].kind
-                                kinds[kind] = (kinds[kind] or 0) + 1
-                            end
-                            local routeValid = #route.positions == #route.nodeIds
-                                and #route.edges == #route.nodeIds - 1
-                                and #route.nodeIds >= 2
-                                and route.nodeIds[1] == startId
-                                and route.nodeIds[#route.nodeIds] == goalId
-                            print("[Fix42-C] routeNodes=" .. tostring(#route.nodeIds)
-                                .. " routeEdges=" .. tostring(#route.edges))
-                            print("[Fix42-C] routeCost=" .. tostring(route.cost))
-                            print("[Fix42-C] transitions WALK=" .. tostring(kinds.WALK)
-                                .. " SLOPE=" .. tostring(kinds.SLOPE)
-                                .. " JUMP=" .. tostring(kinds.JUMP)
-                                .. " CLIMB=" .. tostring(kinds.CLIMB)
-                                .. " FALL=" .. tostring(kinds.FALL))
-                            print("[Fix42-C] routeStructureValid=" .. tostring(routeValid))
-            
-                            if routeValid then
-                                drawRoute(graph, route, "SproutFinder_Fix42C_AStarRoute")
-                                print("[Fix42-C] ROUTE VISUALIZED")
-                                print("[Fix42-C] Character movement begins in 3 seconds")
-                                local controller = MovementController.new(
-                                    player, graph, route, result.world, result.graphConfig, {
-                                        arrivalHorizontal = 2.8,
-                                        arrivalVertical = 4.5,
-                                        stuckSeconds = 2.5,
-                                        maxEdgeSeconds = 15,
-                                        maxTotalSeconds = 100,
-                                        countdownSeconds = 3
-                                    }
-                                )
-                                local moved, movementResult = controller:run()
-                                if moved then
-                                    print("[Fix42-C] MOVEMENT STATUS=Success")
-                                    print("[Fix42-C] elapsed=" .. tostring(math.floor(movementResult.elapsed * 100) / 100))
-                                    print("[Fix42-C] verifiedEdges=" .. tostring(movementResult.routeEdges))
-                                else
-                                    warn("[Fix42-C] MOVEMENT STATUS=Aborted")
-                                    warn("[Fix42-C] reason=" .. tostring(movementResult or "UnknownAbortWithoutReason"))
-                                end
-                            else
-                                warn("[Fix42-C] ROUTE REJECTED: invalid route structure")
-                            end
-                        else
-                            warn("[Fix42-C] A* did not produce a route; movement not started")
-                        end
-                        result.world:destroy()
-                    end
-                end
-            end
-            
-        end)
-        runInProgress = false
-        if not ok then
-            warn("[Fix42-C] RUN ERROR=" .. tostring(err))
-        else
-            print("[Fix42-C] TEST RUN FINISHED")
-        end
-    end)
-    return true
-end
-
-rerunScript()
+return { Graph = GraphModule, Adapter = AdapterModule }
