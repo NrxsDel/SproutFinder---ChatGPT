@@ -1,4 +1,4 @@
--- SproutFinder Fix42-A v2.2 - support validation and detailed graph diagnostics.
+-- SproutFinder Fix42-A v2.3 - downhill gap classification and character diagnostics.
 -- Execute this entire file once in the Roblox client after joining the game.
 -- Starts its own console and local graph scan. No loader or external modules.
 -- Scope: graph discovery/visualization only. Movement and harvesting are later milestones.
@@ -50,7 +50,7 @@ do
 ]]
 
 local Fix42A = {}
-Fix42A.VERSION = "42-A.2.2"
+Fix42A.VERSION = "42-A.2.3"
 
 local DEFAULTS = {
     minX = -128,
@@ -288,6 +288,7 @@ function Fix42A.new(userConfig, world)
             rejectedTransitionsByDetail = {},
             transitionFallbacks = 0,
             transitionFallbacksByKind = {},
+            transitionFallbacksByTargetKind = {},
             transitionDiagnostics = {},
             diagnosticCounts = {},
             climbChecks = 0,
@@ -516,8 +517,9 @@ function Fix42A:_tryTransition(fromNode, toNode)
             kind = "FALL"
         end
     end
-    -- A same-height gap may be jumpable. The adapter must first reject WALK
-    -- because of missing support, then explicitly validate the jump landing.
+    -- Reconsider only genuine missing interior support. Descents beyond the
+    -- near-level JUMP tolerance use FALL, with their own range and validation.
+    -- Supported ramps and invalid endpoint/solid support keep the original kind.
     local precheckedKind, precheckedAllowed, precheckedMetadata
     local fallbackKind, fallbackMetadata
     if kind == "WALK" or kind == "SLOPE" then
@@ -528,13 +530,27 @@ function Fix42A:_tryTransition(fromNode, toNode)
         end
         precheckedKind, precheckedAllowed, precheckedMetadata = kind, canWalk, walkMeta
         if canWalk ~= true and type(walkMeta) == "table"
-            and walkMeta.reason == "UNSUPPORTED_GAP"
-            and horizontal <= (config.maxFlatGapJump or config.maxJumpHorizontal) then
-            fallbackKind, fallbackMetadata = kind, walkMeta
-            self.stats.transitionFallbacks = self.stats.transitionFallbacks + 1
-            self.stats.transitionFallbacksByKind[kind] =
-                (self.stats.transitionFallbacksByKind[kind] or 0) + 1
-            kind = "JUMP"
+            and walkMeta.reason == "UNSUPPORTED_GAP" then
+            local fallbackTarget
+            if vertical < -(config.maxSupportGap or 2) then
+                if absoluteVertical <= config.maxFallDrop
+                    and horizontal <= config.maxFallHorizontal then
+                    fallbackTarget = "FALL"
+                end
+            elseif vertical <= config.maxJumpRise
+                and horizontal <= config.maxJumpHorizontal
+                and horizontal <= (config.maxFlatGapJump or config.maxJumpHorizontal) then
+                fallbackTarget = "JUMP"
+            end
+            if fallbackTarget then
+                fallbackKind, fallbackMetadata = kind, walkMeta
+                self.stats.transitionFallbacks = self.stats.transitionFallbacks + 1
+                self.stats.transitionFallbacksByKind[kind] =
+                    (self.stats.transitionFallbacksByKind[kind] or 0) + 1
+                self.stats.transitionFallbacksByTargetKind[fallbackTarget] =
+                    (self.stats.transitionFallbacksByTargetKind[fallbackTarget] or 0) + 1
+                kind = fallbackTarget
+            end
         end
     end
 
@@ -730,7 +746,7 @@ do
 ]]
 
 local Adapter = {}
-Adapter.VERSION = "42-A.Adapter.2.2"
+Adapter.VERSION = "42-A.Adapter.2.3"
 
 local function isFinite(value)
     return type(value) == "number"
@@ -1249,6 +1265,9 @@ function Adapter.new(options)
                 support = { start = startDetail, destination = endDetail, samples = checks },
             }
         elseif transitionKind == "JUMP" then
+            if horizontalDistance > (config.maxJumpHorizontal or 12) then
+                return false, { reason = "JUMP_DISTANCE_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
             if verticalDelta < -(config.maxSupportGap or 2) then
                 return false, { reason = "JUMP_DROP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
             end
@@ -1281,8 +1300,15 @@ function Adapter.new(options)
                 landingPart = landing.Instance, landing = detail,
             }
         elseif transitionKind == "FALL" then
-            if verticalDelta >= 0 then return false end
-            if math.abs(verticalDelta) > (config.maxFallDrop or 28) then return false end
+            if verticalDelta >= 0 then
+                return false, { reason = "FALL_NOT_DOWNWARD", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
+            if math.abs(verticalDelta) > (config.maxFallDrop or 28) then
+                return false, { reason = "FALL_DROP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
+            if horizontalDistance > (config.maxFallHorizontal or 12) then
+                return false, { reason = "FALL_DISTANCE_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
             local supportParts = {}
             local fromPart = fromSurface.metadata and fromSurface.metadata.part
             local toPart = toSurface.metadata and toSurface.metadata.part
@@ -1799,6 +1825,73 @@ local function formatTransitionDiagnostic(example)
     return line
 end
 
+-- Read-only diagnostics. These settings do not establish physical reachability.
+local function captureRunnerCapabilities(humanoid, workspace)
+    local function property(object, key)
+        local ok, value = pcall(function()
+            if object == nil then return nil end
+            return object[key]
+        end)
+        if ok then return value end
+        return nil
+    end
+    local function numberProperty(object, key)
+        local value = property(object, key)
+        if type(value) == "number" and value == value
+            and value ~= math.huge and value ~= -math.huge then
+            return value
+        end
+        return nil
+    end
+    local snapshot = {
+        useJumpPower = nil,
+        jumpPower = numberProperty(humanoid, "JumpPower"),
+        jumpHeight = numberProperty(humanoid, "JumpHeight"),
+        walkSpeed = numberProperty(humanoid, "WalkSpeed"),
+        gravity = numberProperty(workspace, "Gravity"),
+        jumpingEnabled = nil,
+        mode = "unknown",
+    }
+    local useJumpPower = property(humanoid, "UseJumpPower")
+    if type(useJumpPower) == "boolean" then
+        snapshot.useJumpPower = useJumpPower
+        snapshot.mode = useJumpPower and "JumpPower" or "JumpHeight"
+    end
+    local ok, enabled = pcall(function()
+        local stateTypes = Enum and Enum.HumanoidStateType
+        local jumpingState = stateTypes and stateTypes.Jumping
+        if humanoid == nil or jumpingState == nil then return nil end
+        local getStateEnabled = humanoid.GetStateEnabled
+        if type(getStateEnabled) ~= "function" then return nil end
+        return getStateEnabled(humanoid, jumpingState)
+    end)
+    if ok and type(enabled) == "boolean" then
+        snapshot.jumpingEnabled = enabled
+    end
+    return snapshot
+end
+
+local function formatRunnerCapabilities(snapshot)
+    snapshot = type(snapshot) == "table" and snapshot or {}
+    local function valueText(value)
+        if type(value) == "boolean" then return tostring(value) end
+        if type(value) == "number" and value == value
+            and value ~= math.huge and value ~= -math.huge then
+            return string.format("%.2f", value)
+        end
+        return "unknown"
+    end
+    local mode = snapshot.mode
+    if mode ~= "JumpPower" and mode ~= "JumpHeight" then mode = "unknown" end
+    return "Character jump settings: mode=" .. mode
+        .. "; UseJumpPower=" .. valueText(snapshot.useJumpPower)
+        .. "; JumpPower=" .. valueText(snapshot.jumpPower)
+        .. "; JumpHeight=" .. valueText(snapshot.jumpHeight)
+        .. "; Gravity=" .. valueText(snapshot.gravity)
+        .. "; WalkSpeed=" .. valueText(snapshot.walkSpeed)
+        .. "; JumpingEnabled=" .. valueText(snapshot.jumpingEnabled)
+end
+
 local function describeRunnerError(value)
     local message = tostring(value)
     if type(debug) == "table" and type(debug.traceback) == "function" then
@@ -1815,7 +1908,7 @@ if type(getgenv) == "function" then
 end
 local runnerKey = "__SproutFinderFix42A"
 local runner = {
-    version = "Fix42-A v2.2",
+    version = "Fix42-A v2.3",
     state = "LOADING", running = false, closed = false, generation = 0,
     logs = {}, connections = {}, adapter = nil, lastResult = nil,
     settings = {
@@ -1990,7 +2083,9 @@ function runner:start()
             until false
 
             local center = root.Position
+            local characterCapabilities = captureRunnerCapabilities(humanoid, self.workspace)
             self:log("INFO", string.format("Scan #%d center=(%.2f,%.2f,%.2f)", scanId, center.X, center.Y, center.Z))
+            self:log("INFO", formatRunnerCapabilities(characterCapabilities))
             local settings = self.settings
             local config = {
                 minX = center.X - settings.radius, maxX = center.X + settings.radius,
@@ -2011,6 +2106,10 @@ function runner:start()
             self.adapter = world
             local builder, builderError = GraphModule.new(config, world)
             if not builder then error("GraphConfigurationError: " .. tostring(builderError)) end
+            self:log("INFO", string.format(
+                "Graph limits: jumpRise=%.2f; jumpHorizontal=%.2f; nearLevelDrop=%.2f; fallDrop=%.2f; fallHorizontal=%.2f; character capability validation=pending",
+                builder.config.maxJumpRise, builder.config.maxJumpHorizontal,
+                builder.config.maxSupportGap, builder.config.maxFallDrop, builder.config.maxFallHorizontal))
             local startedAt, lastUpdate = os.clock(), -math.huge
             local totalCells = (math.floor((config.maxX - config.minX) / config.cellSize) + 1)
                 * (math.floor((config.maxZ - config.minZ) / config.cellSize) + 1)
@@ -2049,6 +2148,7 @@ function runner:start()
                 graph = graph, status = status, valid = valid,
                 scanId = scanId, origin = { x = center.X, y = center.Y, z = center.Z },
                 supportDiagnostics = world.supportDiagnostics,
+                characterCapabilities = characterCapabilities,
                 graphConfig = builder.config, elapsed = elapsed,
                 nodeCount = nodeCount, edgeCount = edgeCount,
             }
@@ -2066,14 +2166,17 @@ function runner:start()
             for detail, count in pairs(status.stats.rejectedTransitionsByDetail or {}) do
                 self:log("INFO", "Rejected detail " .. detail .. "=" .. count)
             end
-            self:log("INFO", "WALK/SLOPE gap candidates reconsidered as JUMP=" .. (status.stats.transitionFallbacks or 0))
+            local fallbackTargets = status.stats.transitionFallbacksByTargetKind or {}
+            self:log("INFO", "WALK/SLOPE gap fallback candidates=" .. (status.stats.transitionFallbacks or 0)
+                .. "; JUMP=" .. (fallbackTargets.JUMP or 0)
+                .. "; FALL=" .. (fallbackTargets.FALL or 0))
             local support = world.supportDiagnostics or {}
             self:log("INFO", "Support probes=" .. (support.probes or 0)
                 .. "; skipped noncollidable hits=" .. (support.skippedNonCollidable or 0)
                 .. "; skipped humanoid hits=" .. (support.skippedHumanoids or 0))
             for detail, count in pairs(support.failuresByReason or {}) do
                 self:log("INFO", "Support probe failures " .. detail .. "=" .. count
-                    .. " (includes gap checks before JUMP)")
+                    .. " (includes gap checks before JUMP/FALL validation)")
             end
             local examples = status.stats.transitionDiagnostics or {}
             self:log("INFO", "Transition examples=" .. #examples .. " (up to 2 per outcome/reason; 24 total)")
