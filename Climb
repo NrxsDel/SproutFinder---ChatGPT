@@ -1,0 +1,3779 @@
+-- SproutFinder Fix42-A CLIMB Diagnostic v1.0
+-- Execute this entire file once in the Roblox client. No external loader.
+-- Embeds the unchanged v2.5 Graph/Adapter core and runs eight controlled cases.
+-- Test shapes live only inside an owned WorldModel under this diagnostic UI.
+-- No avatar movement, map edits, harvesting, or server hopping.
+-- A PASS validates controlled engine-query graph behavior, not physical climbing.
+
+local GraphModule
+do
+--[[
+    SproutFinder Fix42-A: Incremental 3D Navigation Graph
+    Language: Standard Lua 5.1-compatible syntax
+
+    PURPOSE
+      Builds a surface-aware graph from a supplied world adapter. The graph
+      represents sampled 3D surfaces and only adds transitions that pass the
+      adapter's geometry and nominal movement model. Execution is validated later.
+
+    IMPORTANT
+      This module deliberately contains no Roblox/Luau syntax. A Roblox-side
+      adapter must translate Workspace raycasts, overlap/clearance queries, and
+      climbable-object detection into the plain-Lua data contract below.
+
+    WORLD ADAPTER CONTRACT
+      world:sampleSurfaces(x, z, config) -> array of surfaces
+        Each surface is a table:
+          x, y, z       required finite numbers
+          nx, ny, nz    optional surface normal; defaults to (0, 1, 0)
+          clear         must be true to accept the surface
+          flowerTop     true if this surface belongs to a FlowerTop object
+          surfaceKey    optional stable identifier
+          metadata      optional adapter-owned data
+
+      world:canTraverse(fromSurface, toSurface, transitionKind, config)
+        -> true/false [, metadata]
+        Must perform the appropriate clearance/obstruction/landing checks.
+        It must ignore FlowerTop in every query and must not treat it as ground.
+
+      world:hasClimbableLink(fromSurface, toSurface, config) -> true/false
+        Must confirm a real climbable connection, not merely a nearby wall.
+
+    INCREMENTAL USE
+      local builder = Fix42A.new(config, world)
+      while not builder:isDone() do
+          local status = builder:step(40) -- at most 40 work units this call
+          -- yield/wait between calls in the host runtime
+      end
+      local graph = builder:getGraph()
+
+    A work unit is one sampled grid cell or one candidate node-pair check.
+]]
+
+local Fix42A = {}
+Fix42A.VERSION = "42-A.2.5"
+
+local DEFAULTS = {
+    minX = -128,
+    maxX = 128,
+    minZ = -128,
+    maxZ = 128,
+    cellSize = 8,
+    maxSurfacesPerCell = 8,
+    minNormalY = 0.70,
+    maxSlopeDegrees = 45,
+    slopeTransitionDegrees = 8,
+    maxWalkStep = 3.5,
+    maxWalkSlopeRise = 10,
+    maxFlatGapJump = 12,
+    groundContinuityStep = 1.5,
+    maxSupportGap = 2.0,
+    maxJumpRise = 12,
+    maxJumpHorizontal = 12,
+    jumpApexMargin = 0.5,
+    jumpHorizontalSpeedFactor = 0.85,
+    maxJumpFlightSeconds = 2,
+    jumpMaxTimeStep = 1 / 30,
+    jumpClearanceStep = 2,
+    jumpMaxSamples = 160,
+    maxFallDrop = 28,
+    maxFallHorizontal = 12,
+    fallHorizontalSpeedFactor = 0.85,
+    maxFallFlightSeconds = 2,
+    fallMaxTimeStep = 1 / 30,
+    fallClearanceStep = 2,
+    fallMaxSamples = 160,
+    fallExitStep = 0.5,
+    fallExitMaxSamples = 32,
+    fallExitRefinements = 6,
+    maxNeighborHorizontal = 12,
+    maxVerticalDifference = 32,
+    maxClimbVerticalDifference = 64,
+    walkCostMultiplier = 1.0,
+    slopeCostMultiplier = 1.15,
+    jumpCostMultiplier = 1.35,
+    climbCostMultiplier = 1.6,
+    fallCostMultiplier = 1.1,
+    verticalCostMultiplier = 0.15,
+    maxCandidateNodesPerNode = 64,
+}
+
+local VALID_TRANSITIONS = {
+    WALK = true,
+    SLOPE = true,
+    JUMP = true,
+    CLIMB = true,
+    FALL = true,
+}
+
+local function copyTable(source)
+    local result = {}
+    local key, value
+    for key, value in pairs(source) do
+        result[key] = value
+    end
+    return result
+end
+
+local function mergeConfig(userConfig)
+    local config = copyTable(DEFAULTS)
+    if type(userConfig) == "table" then
+        local key, value
+        for key, value in pairs(userConfig) do
+            config[key] = value
+        end
+    end
+    return config
+end
+
+local function isFiniteNumber(value)
+    return type(value) == "number"
+       and value == value
+       and value ~= math.huge
+       and value ~= -math.huge
+end
+
+local function validPosition(surface)
+    return type(surface) == "table"
+       and isFiniteNumber(surface.x)
+       and isFiniteNumber(surface.y)
+       and isFiniteNumber(surface.z)
+end
+
+local function distance3(a, b)
+    local dx = b.x - a.x
+    local dy = b.y - a.y
+    local dz = b.z - a.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function horizontalDistance(a, b)
+    local dx = b.x - a.x
+    local dz = b.z - a.z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function clamp(value, low, high)
+    if value < low then return low end
+    if value > high then return high end
+    return value
+end
+
+local function slopeDegrees(surface)
+    local ny = surface.ny
+    if not isFiniteNumber(ny) then ny = 1 end
+    ny = clamp(ny, -1, 1)
+    return math.deg(math.acos(ny))
+end
+
+local function makeCellKey(ix, iz)
+    return tostring(ix) .. ":" .. tostring(iz)
+end
+
+local function makeNodeId(ix, iz, layer)
+    return "n:" .. tostring(ix) .. ":" .. tostring(iz) .. ":" .. tostring(layer)
+end
+
+local function surfaceIsRejected(surface, config)
+    if surface.clear ~= true then return true end
+    if surface.flowerTop == true then return true end
+    if surface.instanceName == "FlowerTop" then return true end
+    if surface.name == "FlowerTop" then return true end
+
+    local ny = surface.ny
+    if not isFiniteNumber(ny) then ny = 1 end
+    if ny < config.minNormalY then return true end
+
+    if slopeDegrees(surface) > config.maxSlopeDegrees then return true end
+    return false
+end
+
+local function edgeCost(fromSurface, toSurface, kind, config)
+    local length = distance3(fromSurface, toSurface)
+    local multiplier = config.walkCostMultiplier
+    if kind == "SLOPE" then
+        multiplier = config.slopeCostMultiplier
+    elseif kind == "JUMP" then
+        multiplier = config.jumpCostMultiplier
+    elseif kind == "CLIMB" then
+        multiplier = config.climbCostMultiplier
+    elseif kind == "FALL" then
+        multiplier = config.fallCostMultiplier
+    end
+
+    local vertical = math.abs(toSurface.y - fromSurface.y)
+    return length * multiplier + vertical * config.verticalCostMultiplier
+end
+
+local function callAdapter(world, methodName, ...)
+    local method = world[methodName]
+    if type(method) ~= "function" then
+        return false, "Missing world adapter method: " .. methodName
+    end
+
+    local ok, first, second = pcall(method, world, ...)
+    if not ok then
+        return false, "Adapter error in " .. methodName .. ": " .. tostring(first)
+    end
+    return true, first, second
+end
+
+function Fix42A.validateConfig(config)
+    local errors = {}
+    local numericPositive = {
+        "cellSize", "maxSurfacesPerCell", "maxNeighborHorizontal",
+        "maxVerticalDifference", "maxClimbVerticalDifference", "maxCandidateNodesPerNode"
+    }
+    local i, key
+    for i = 1, #numericPositive do
+        key = numericPositive[i]
+        if not isFiniteNumber(config[key]) or config[key] <= 0 then
+            errors[#errors + 1] = key .. " must be a positive finite number"
+        end
+    end
+
+    if not isFiniteNumber(config.minX) or not isFiniteNumber(config.maxX)
+       or config.minX >= config.maxX then
+        errors[#errors + 1] = "minX/maxX bounds are invalid"
+    end
+    if not isFiniteNumber(config.minZ) or not isFiniteNumber(config.maxZ)
+       or config.minZ >= config.maxZ then
+        errors[#errors + 1] = "minZ/maxZ bounds are invalid"
+    end
+    if not isFiniteNumber(config.minNormalY) or config.minNormalY < -1
+       or config.minNormalY > 1 then
+        errors[#errors + 1] = "minNormalY must be between -1 and 1"
+    end
+    if not isFiniteNumber(config.maxSlopeDegrees) or config.maxSlopeDegrees < 0
+       or config.maxSlopeDegrees > 90 then
+        errors[#errors + 1] = "maxSlopeDegrees must be between 0 and 90"
+    end
+    return #errors == 0, errors
+end
+
+function Fix42A.new(userConfig, world)
+    local config = mergeConfig(userConfig)
+    local valid, errors = Fix42A.validateConfig(config)
+    if not valid then
+        return nil, "Invalid configuration: " .. table.concat(errors, "; ")
+    end
+    if type(world) ~= "table" then
+        return nil, "A world adapter table is required"
+    end
+    if type(world.sampleSurfaces) ~= "function" then
+        return nil, "world.sampleSurfaces is required"
+    end
+    if type(world.canTraverse) ~= "function" then
+        return nil, "world.canTraverse is required"
+    end
+    if type(world.hasClimbableLink) ~= "function" then
+        return nil, "world.hasClimbableLink is required"
+    end
+
+    local builder = {
+        config = config,
+        world = world,
+        phase = "SAMPLE",
+        done = false,
+        failed = false,
+        error = nil,
+        nextX = config.minX,
+        nextZ = config.minZ,
+        ix = 0,
+        iz = 0,
+        nodes = {},
+        edges = {},
+        cells = {},
+        nodeOrder = {},
+        sampleIndex = 1,
+        edgeNodeIndex = 1,
+        candidateIndex = 1,
+        stats = {
+            sampledCells = 0,
+            acceptedSurfaces = 0,
+            rejectedSurfaces = 0,
+            candidateTransitions = 0,
+            acceptedTransitions = 0,
+            rejectedTransitions = 0,
+            adapterErrors = 0,
+            transitionCandidatesByKind = {},
+            acceptedTransitionsByKind = {},
+            rejectedTransitionsByReason = {},
+            rejectedTransitionsByPart = {},
+            rejectedTransitionsByDetail = {},
+            transitionFallbacks = 0,
+            transitionFallbacksByKind = {},
+            transitionFallbacksByTargetKind = {},
+            transitionDiagnostics = {},
+            diagnosticCounts = {},
+            climbChecks = 0,
+            climbLinksFound = 0,
+            climbDetectionErrors = 0,
+            climbCandidatesRejectedByRange = 0,
+        },
+        graph = {
+            nodes = {},
+            edges = {},
+            revision = 1,
+            metadata = {
+                builderVersion = Fix42A.VERSION,
+                config = copyTable(config),
+            },
+        },
+    }
+    return setmetatable(builder, { __index = Fix42A })
+end
+
+function Fix42A:isDone()
+    return self.done == true
+end
+
+function Fix42A:getStatus()
+    return {
+        phase = self.phase,
+        done = self.done,
+        failed = self.failed,
+        error = self.error,
+        stats = copyTable(self.stats),
+        nodeCount = #self.nodeOrder,
+    }
+end
+
+function Fix42A:_fail(message)
+    self.failed = true
+    self.done = true
+    self.phase = "FAILED"
+    self.error = tostring(message)
+end
+
+function Fix42A:_sampleCell()
+    local config = self.config
+    local x = self.nextX
+    local z = self.nextZ
+    local ok, surfaces, adapterError = callAdapter(self.world, "sampleSurfaces", x, z, config)
+    self.stats.sampledCells = self.stats.sampledCells + 1
+    if not ok then
+        self.stats.adapterErrors = self.stats.adapterErrors + 1
+        self:_fail(surfaces)
+        return
+    end
+    if type(surfaces) ~= "table" then
+        self:_fail("sampleSurfaces must return an array of surfaces")
+        return
+    end
+
+    self.ix = math.floor((x - config.minX) / config.cellSize) + 1
+    local cellKey = makeCellKey(self.ix, self.iz)
+    local accepted = {}
+    local i, surface
+    for i = 1, math.min(#surfaces, config.maxSurfacesPerCell) do
+        surface = surfaces[i]
+        if validPosition(surface) and not surfaceIsRejected(surface, config) then
+            local nodeId = makeNodeId(self.ix, self.iz, #accepted + 1)
+            local normalized = copyTable(surface)
+            normalized.nx = isFiniteNumber(surface.nx) and surface.nx or 0
+            normalized.ny = isFiniteNumber(surface.ny) and surface.ny or 1
+            normalized.nz = isFiniteNumber(surface.nz) and surface.nz or 0
+            normalized.id = nodeId
+            normalized.cellX = self.ix
+            normalized.cellZ = self.iz
+            self.graph.nodes[nodeId] = normalized
+            self.graph.edges[nodeId] = {}
+            self.nodes[nodeId] = normalized
+            self.nodeOrder[#self.nodeOrder + 1] = nodeId
+            accepted[#accepted + 1] = nodeId
+            self.stats.acceptedSurfaces = self.stats.acceptedSurfaces + 1
+        else
+            self.stats.rejectedSurfaces = self.stats.rejectedSurfaces + 1
+        end
+    end
+    self.cells[cellKey] = accepted
+
+    self.nextX = self.nextX + config.cellSize
+    if self.nextX > config.maxX then
+        self.nextX = config.minX
+        self.nextZ = self.nextZ + config.cellSize
+        self.ix = 0
+        self.iz = self.iz + 1
+    end
+    if self.nextZ > config.maxZ then
+        self.phase = "CONNECT"
+        self.edgeNodeIndex = 1
+        self.candidateIndex = 1
+        self.candidateList = nil
+    end
+end
+
+function Fix42A:_getNeighborNodeIds(node)
+    local result = {}
+    local dx, dz, layer
+    local offsets = {
+        {-1, -1}, {-1, 0}, {-1, 1},
+        {0, -1},           {0, 1},
+        {1, -1},  {1, 0},  {1, 1},
+    }
+    local i, offset, cellKey, ids, j
+    -- Include other sampled surfaces in the same cell; exclude the source node.
+    cellKey = makeCellKey(node.cellX, node.cellZ)
+    ids = self.cells[cellKey]
+    if ids then
+        for j = 1, #ids do
+            if ids[j] ~= node.id then
+                result[#result + 1] = ids[j]
+            end
+        end
+    end
+    for i = 1, #offsets do
+        offset = offsets[i]
+        dx = node.cellX + offset[1]
+        dz = node.cellZ + offset[2]
+        cellKey = makeCellKey(dx, dz)
+        ids = self.cells[cellKey]
+        if ids then
+            for j = 1, #ids do
+                result[#result + 1] = ids[j]
+            end
+        end
+    end
+    return result
+end
+
+-- Keep a small number of examples per outcome. Counters above remain complete.
+function Fix42A:_recordTransitionDiagnostic(outcome, fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
+    metadata = type(metadata) == "table" and metadata or {}
+    local detail = metadata.detailReason
+    local reason = metadata.reason or (outcome == "ACCEPTED" and "ACCEPTED" or "REJECTED_WITHOUT_REASON")
+    local key = outcome .. ":" .. tostring(kind) .. ":" .. reason .. ":" .. tostring(detail or "")
+    if outcome == "REJECTED" and detail then
+        local detailKey = tostring(kind) .. "/" .. reason .. "/" .. detail
+        self.stats.rejectedTransitionsByDetail[detailKey] =
+            (self.stats.rejectedTransitionsByDetail[detailKey] or 0) + 1
+    end
+    if outcome == "ACCEPTED" and kind == "WALK" then return end
+    local count = self.stats.diagnosticCounts[key] or 0
+    if count >= 2 or #self.stats.transitionDiagnostics >= 24 then return end
+    self.stats.diagnosticCounts[key] = count + 1
+    local sample = {
+        outcome = outcome, kind = kind, reason = reason, detailReason = detail,
+        fromId = fromNode.id, toId = toNode.id,
+        fromX = fromNode.x, fromY = fromNode.y, fromZ = fromNode.z,
+        toX = toNode.x, toY = toNode.y, toZ = toNode.z,
+        fromPart = fromNode.instanceName or fromNode.name or "unknown",
+        toPart = toNode.instanceName or toNode.name or "unknown",
+        horizontalDistance = horizontalDistance(fromNode, toNode),
+        verticalDelta = toNode.y - fromNode.y,
+        fallbackFromKind = fallbackKind,
+    }
+    for _, keyName in ipairs({"partName", "partClass", "partPath", "expectedY", "hitY",
+        "heightDifference", "normalY", "minNormalY", "maxHeightError", "probeX", "probeY", "probeZ",
+        "attempts", "skippedNonCollidable", "skippedHumanoids", "sample", "samples"}) do
+        sample[keyName] = metadata[keyName]
+    end
+    for _, keyName in ipairs({"apexRise", "allowedApexRise", "horizontalSpeed", "maxHorizontalSpeed",
+        "flightTime", "drop", "stage", "trajectorySample", "trajectorySamples", "trajectoryTime", "pathX", "pathY", "pathZ"}) do
+        sample[keyName] = metadata[keyName]
+    end
+    if type(metadata.trajectory) == "table" then
+        local trajectory = metadata.trajectory
+        sample.trajectoryModel, sample.jumpMode = trajectory.model, trajectory.mode
+        for _, keyName in ipairs({"launchSpeed", "gravity", "flightTime", "horizontalSpeed",
+            "maxHorizontalSpeed", "apexRise", "drop", "sampleCount"}) do
+            sample[keyName] = trajectory[keyName]
+        end
+    end
+    if type(metadata.connector) == "table" then
+        local connector = metadata.connector
+        sample.approachDistance = connector.approachDistance
+        sample.ledgeBracketWidth = connector.ledgeBracketWidth
+        if type(connector.takeoff) == "table" then
+            sample.ledgeX, sample.ledgeY, sample.ledgeZ =
+                connector.takeoff.x, connector.takeoff.y, connector.takeoff.z
+        end
+    end
+    if metadata.climbablePart then sample.climbPartName = metadata.climbablePart.Name end
+    if type(fallbackMetadata) == "table" then
+        sample.fallbackReason = fallbackMetadata.reason
+        sample.fallbackDetail = fallbackMetadata.detailReason
+        sample.fallbackSample = fallbackMetadata.sample
+        sample.fallbackSamples = fallbackMetadata.samples
+        sample.fallbackProbeX = fallbackMetadata.probeX
+        sample.fallbackProbeY = fallbackMetadata.probeY
+        sample.fallbackProbeZ = fallbackMetadata.probeZ
+    end
+    self.stats.transitionDiagnostics[#self.stats.transitionDiagnostics + 1] = sample
+end
+
+function Fix42A:_tryTransition(fromNode, toNode)
+    if fromNode.id == toNode.id then return end
+    local config = self.config
+    local horizontal = horizontalDistance(fromNode, toNode)
+    local vertical = toNode.y - fromNode.y
+    local absoluteVertical = math.abs(vertical)
+
+    if horizontal > config.maxNeighborHorizontal then
+        return
+    end
+
+    local kind = nil
+    local precheckedKind, precheckedAllowed, precheckedMetadata
+    local climbable = false
+    local slope = math.max(slopeDegrees(fromNode), slopeDegrees(toNode))
+    local normalRange = absoluteVertical <= config.maxVerticalDifference
+    local climbRange = absoluteVertical <= (config.maxClimbVerticalDifference or 64)
+    local hasClimb = false
+
+    -- Check for a real climbable connection before assigning JUMP/FALL.
+    -- This also permits tall ladder links beyond the ordinary jump/fall height.
+    if absoluteVertical > config.maxWalkStep and climbRange then
+        self.stats.climbChecks = self.stats.climbChecks + 1
+        local climbOk, climbResult, climbMetadata = callAdapter(self.world, "hasClimbableLink", fromNode, toNode, config)
+        if not climbOk then
+            self.stats.adapterErrors = self.stats.adapterErrors + 1
+            self.stats.climbDetectionErrors = self.stats.climbDetectionErrors + 1
+            return
+        end
+        hasClimb = climbResult == true
+        if hasClimb then
+            self.stats.climbLinksFound = self.stats.climbLinksFound + 1
+            kind = "CLIMB"
+            climbable = true
+            precheckedKind, precheckedAllowed, precheckedMetadata = kind, true, climbMetadata
+        end
+    elseif absoluteVertical > (config.maxClimbVerticalDifference or 64) then
+        self.stats.climbCandidatesRejectedByRange = self.stats.climbCandidatesRejectedByRange + 1
+    end
+
+    if not kind and normalRange then
+        local walkLike = slope >= config.slopeTransitionDegrees
+        local permittedWalkRise = walkLike and (config.maxWalkSlopeRise or 10) or config.maxWalkStep
+        if absoluteVertical <= permittedWalkRise then
+            kind = walkLike and "SLOPE" or "WALK"
+        elseif vertical > 0 and vertical <= config.maxJumpRise
+            and horizontal <= config.maxJumpHorizontal then
+            kind = "JUMP"
+        elseif vertical < 0 and absoluteVertical <= config.maxFallDrop
+            and horizontal <= config.maxFallHorizontal then
+            kind = "FALL"
+        end
+    end
+    -- Reconsider only genuine missing interior support. Descents beyond the
+    -- near-level JUMP tolerance use FALL, with their own range and validation.
+    -- Supported ramps and invalid endpoint/solid support keep the original kind.
+    local fallbackKind, fallbackMetadata
+    if kind == "WALK" or kind == "SLOPE" then
+        local okWalk, canWalk, walkMeta = callAdapter(self.world, "canTraverse", fromNode, toNode, kind, config)
+        if not okWalk then
+            self.stats.adapterErrors = self.stats.adapterErrors + 1
+            return
+        end
+        precheckedKind, precheckedAllowed, precheckedMetadata = kind, canWalk, walkMeta
+        if canWalk ~= true and type(walkMeta) == "table"
+            and walkMeta.reason == "UNSUPPORTED_GAP" then
+            local fallbackTarget
+            if vertical < -(config.maxSupportGap or 2) then
+                if absoluteVertical <= config.maxFallDrop
+                    and horizontal <= config.maxFallHorizontal then
+                    fallbackTarget = "FALL"
+                end
+            elseif vertical <= config.maxJumpRise
+                and horizontal <= config.maxJumpHorizontal
+                and horizontal <= (config.maxFlatGapJump or config.maxJumpHorizontal) then
+                fallbackTarget = "JUMP"
+            end
+            if fallbackTarget then
+                fallbackKind, fallbackMetadata = kind, walkMeta
+                self.stats.transitionFallbacks = self.stats.transitionFallbacks + 1
+                self.stats.transitionFallbacksByKind[kind] =
+                    (self.stats.transitionFallbacksByKind[kind] or 0) + 1
+                self.stats.transitionFallbacksByTargetKind[fallbackTarget] =
+                    (self.stats.transitionFallbacksByTargetKind[fallbackTarget] or 0) + 1
+                kind = fallbackTarget
+            end
+        end
+    end
+
+    if not kind or not VALID_TRANSITIONS[kind] then return end
+    self.stats.candidateTransitions = self.stats.candidateTransitions + 1
+    self.stats.transitionCandidatesByKind[kind] =
+        (self.stats.transitionCandidatesByKind[kind] or 0) + 1
+
+    local ok, canPass, metadata
+    if precheckedKind == kind then
+        -- Reuse the exact decision just made; do not probe the same WALK twice.
+        ok, canPass, metadata = true, precheckedAllowed, precheckedMetadata
+    else
+        ok, canPass, metadata = callAdapter(
+            self.world, "canTraverse", fromNode, toNode, kind, config
+        )
+    end
+    if not ok then
+        self.stats.adapterErrors = self.stats.adapterErrors + 1
+        return
+    end
+    if canPass ~= true then
+        self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        local reason = type(metadata) == "table" and metadata.reason or "REJECTED_WITHOUT_REASON"
+        local partName = type(metadata) == "table" and metadata.partName or nil
+        if partName then
+            self.stats.rejectedTransitionsByPart[partName] =
+                (self.stats.rejectedTransitionsByPart[partName] or 0) + 1
+        end
+        self.stats.rejectedTransitionsByReason[reason] =
+            (self.stats.rejectedTransitionsByReason[reason] or 0) + 1
+        self:_recordTransitionDiagnostic("REJECTED", fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
+        return
+    end
+
+    local cost = edgeCost(fromNode, toNode, kind, config)
+    if not isFiniteNumber(cost) or cost < 0 then
+        self.stats.rejectedTransitions = self.stats.rejectedTransitions + 1
+        self.stats.rejectedTransitionsByReason.INVALID_EDGE_COST =
+            (self.stats.rejectedTransitionsByReason.INVALID_EDGE_COST or 0) + 1
+        return
+    end
+
+    local edge = {
+        to = toNode.id,
+        cost = cost,
+        kind = kind,
+        metadata = metadata,
+        climbable = climbable,
+    }
+    local outgoing = self.graph.edges[fromNode.id]
+    outgoing[#outgoing + 1] = edge
+    self.stats.acceptedTransitions = self.stats.acceptedTransitions + 1
+    self.stats.acceptedTransitionsByKind[kind] =
+        (self.stats.acceptedTransitionsByKind[kind] or 0) + 1
+    self:_recordTransitionDiagnostic("ACCEPTED", fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
+end
+
+function Fix42A:_connectOneNode()
+    local nodeId = self.nodeOrder[self.edgeNodeIndex]
+    if not nodeId then
+        self.phase = "COMPLETE"
+        self.done = true
+        self.graph.metadata.stats = copyTable(self.stats)
+        return
+    end
+
+    local fromNode = self.nodes[nodeId]
+    if not self.candidateList then
+        self.candidateList = self:_getNeighborNodeIds(fromNode)
+        self.candidateIndex = 1
+    end
+
+    local toId = self.candidateList[self.candidateIndex]
+    if not toId then
+        self.edgeNodeIndex = self.edgeNodeIndex + 1
+        self.candidateList = nil
+        return
+    end
+
+    self.candidateIndex = self.candidateIndex + 1
+    if self.candidateIndex > self.config.maxCandidateNodesPerNode + 1 then
+        self.edgeNodeIndex = self.edgeNodeIndex + 1
+        self.candidateList = nil
+        return
+    end
+
+    local toNode = self.nodes[toId]
+    if toNode then
+        self:_tryTransition(fromNode, toNode)
+    end
+end
+
+function Fix42A:step(maxWork)
+    if self.done then return self:getStatus() end
+    if not isFiniteNumber(maxWork) or maxWork < 1 then maxWork = 1 end
+    maxWork = math.floor(maxWork)
+
+    local work = 0
+    while work < maxWork and not self.done do
+        if self.phase == "SAMPLE" then
+            self:_sampleCell()
+        elseif self.phase == "CONNECT" then
+            self:_connectOneNode()
+        else
+            self:_fail("Unknown builder phase: " .. tostring(self.phase))
+        end
+        work = work + 1
+    end
+
+    local status = self:getStatus()
+    status.workUnits = work
+    return status
+end
+
+function Fix42A:getGraph()
+    if not self.done or self.failed then
+        return nil, "Graph is not complete"
+    end
+    return self.graph
+end
+
+function Fix42A.validateGraph(graph)
+    local errors = {}
+    if type(graph) ~= "table" or type(graph.nodes) ~= "table"
+       or type(graph.edges) ~= "table" then
+        return false, { "Graph must contain nodes and edges tables" }
+    end
+
+    local nodeId, node
+    for nodeId, node in pairs(graph.nodes) do
+        if not validPosition(node) then
+            errors[#errors + 1] = "Invalid position for node " .. tostring(nodeId)
+        end
+        if node.flowerTop == true or node.instanceName == "FlowerTop"
+           or node.name == "FlowerTop" then
+            errors[#errors + 1] = "FlowerTop was incorrectly accepted as node " .. tostring(nodeId)
+        end
+        if type(graph.edges[nodeId]) ~= "table" then
+            errors[#errors + 1] = "Missing outgoing edge list for node " .. tostring(nodeId)
+        end
+    end
+
+    local fromId, outgoing, index, edge
+    for fromId, outgoing in pairs(graph.edges) do
+        if type(graph.nodes[fromId]) ~= "table" then
+            errors[#errors + 1] = "Edges reference missing source node " .. tostring(fromId)
+        elseif type(outgoing) ~= "table" then
+            errors[#errors + 1] = "Outgoing edges must be a table for " .. tostring(fromId)
+        else
+            for index = 1, #outgoing do
+                edge = outgoing[index]
+                if type(edge) ~= "table" then
+                    errors[#errors + 1] = "Malformed edge from " .. tostring(fromId)
+                else
+                    if type(graph.nodes[edge.to]) ~= "table" then
+                        errors[#errors + 1] = "Edge from " .. tostring(fromId) .. " targets missing node"
+                    end
+                    if not isFiniteNumber(edge.cost) or edge.cost < 0 then
+                        errors[#errors + 1] = "Invalid edge cost from " .. tostring(fromId)
+                    end
+                    if not VALID_TRANSITIONS[edge.kind] then
+                        errors[#errors + 1] = "Invalid transition kind from " .. tostring(fromId)
+                    end
+                end
+            end
+        end
+    end
+
+    return #errors == 0, errors
+end
+
+GraphModule = Fix42A
+end
+-- BEGIN JUMP MODEL
+-- Character-aware nominal JUMP model. No movement commands or world queries.
+-- Power-mode v0=JumpPower is a model assumption, not an engine calibration.
+local JumpModel = {}
+
+local JUMP_MODEL_NAME = "nominal-ballistic"
+local JUMP_MODEL_DEFAULTS = {
+    maxJumpRise = 12,
+    maxJumpHorizontal = 12,
+    maxSupportGap = 2,
+    jumpApexMargin = 0.5,
+    jumpHorizontalSpeedFactor = 0.85,
+    maxJumpFlightSeconds = 2,
+    jumpMaxTimeStep = 1 / 30,
+    jumpClearanceStep = 2,
+    jumpMaxSamples = 160,
+}
+
+local function jumpModelFinite(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+local function jumpModelFailure(reason, detail, field)
+    return { reason = reason, detailReason = detail, field = field, model = JUMP_MODEL_NAME }
+end
+
+local function jumpModelSettings(config, base)
+    if config ~= nil and type(config) ~= "table" then
+        return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "EXPECTED_TABLE", "config")
+    end
+    local settings = {}
+    for key, default in pairs(JUMP_MODEL_DEFAULTS) do
+        local value = type(base) == "table" and base[key] or nil
+        if value == nil then value = default end
+        if config and config[key] ~= nil then value = config[key] end
+        if not jumpModelFinite(value) then
+            return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "NONFINITE_SETTING", key)
+        end
+        settings[key] = value
+    end
+    for _, key in ipairs({ "maxJumpRise", "maxJumpHorizontal", "maxSupportGap", "jumpApexMargin" }) do
+        if settings[key] < 0 then
+            return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "NEGATIVE_SETTING", key)
+        end
+    end
+    for _, key in ipairs({ "maxJumpFlightSeconds", "jumpMaxTimeStep", "jumpClearanceStep" }) do
+        if settings[key] <= 0 then
+            return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "NONPOSITIVE_SETTING", key)
+        end
+    end
+    if settings.jumpHorizontalSpeedFactor <= 0 or settings.jumpHorizontalSpeedFactor > 1 then
+        return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "SPEED_FACTOR_OUT_OF_RANGE", "jumpHorizontalSpeedFactor")
+    end
+    -- A hard ceiling also keeps programmatic callers from requesting an unbounded loop.
+    if settings.jumpMaxSamples < 2 or settings.jumpMaxSamples > 4096
+        or settings.jumpMaxSamples ~= math.floor(settings.jumpMaxSamples) then
+        return nil, jumpModelFailure("JUMP_CONFIG_INVALID", "SAMPLE_LIMIT_OUT_OF_RANGE", "jumpMaxSamples")
+    end
+    return settings
+end
+
+function JumpModel.profile(capabilities, config)
+    local settings, settingsError = jumpModelSettings(config)
+    if not settings then return nil, settingsError end
+    if type(capabilities) ~= "table" then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_UNKNOWN", "MISSING_SNAPSHOT", "characterCapabilities")
+    end
+    if capabilities.jumpingEnabled == false then
+        return nil, jumpModelFailure("JUMP_DISABLED", "JUMPING_STATE_DISABLED", "jumpingEnabled")
+    end
+    if capabilities.jumpingEnabled ~= true then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_UNKNOWN", "JUMPING_STATE_UNKNOWN", "jumpingEnabled")
+    end
+    if type(capabilities.useJumpPower) ~= "boolean" then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_UNKNOWN", "JUMP_MODE_UNKNOWN", "useJumpPower")
+    end
+    for _, field in ipairs({ "gravity", "walkSpeed" }) do
+        local value = capabilities[field]
+        if value == nil then
+            return nil, jumpModelFailure("JUMP_CAPABILITY_UNKNOWN", "MISSING_VALUE", field)
+        end
+        if not jumpModelFinite(value) then
+            return nil, jumpModelFailure("JUMP_CAPABILITY_INVALID", "NONFINITE_VALUE", field)
+        end
+    end
+    if capabilities.gravity <= 0 then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_INVALID", "NONPOSITIVE_GRAVITY", "gravity")
+    end
+    if capabilities.walkSpeed < 0 then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_INVALID", "NEGATIVE_WALK_SPEED", "walkSpeed")
+    end
+    local activeField = capabilities.useJumpPower and "jumpPower" or "jumpHeight"
+    local activeValue = capabilities[activeField]
+    if activeValue == nil then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_UNKNOWN", "MISSING_ACTIVE_SETTING", activeField)
+    end
+    if not jumpModelFinite(activeValue) or activeValue <= 0 then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_INVALID", "INVALID_ACTIVE_SETTING", activeField)
+    end
+    local gravity = capabilities.gravity
+    local launchSpeed = capabilities.useJumpPower and activeValue
+        or math.sqrt(2 * gravity * activeValue)
+    local apexRise = launchSpeed * launchSpeed / (2 * gravity)
+    local apexTime = launchSpeed / gravity
+    local maxHorizontalSpeed = capabilities.walkSpeed * settings.jumpHorizontalSpeedFactor
+    if not jumpModelFinite(launchSpeed) or launchSpeed <= 0
+        or not jumpModelFinite(apexRise) or apexRise <= 0
+        or not jumpModelFinite(apexTime) or apexTime <= 0
+        or not jumpModelFinite(maxHorizontalSpeed) then
+        return nil, jumpModelFailure("JUMP_CAPABILITY_INVALID", "NONFINITE_MODEL", activeField)
+    end
+    return {
+        model = JUMP_MODEL_NAME,
+        mode = capabilities.useJumpPower and "JumpPower" or "JumpHeight",
+        useJumpPower = capabilities.useJumpPower,
+        jumpingEnabled = true,
+        launchSpeed = launchSpeed,
+        gravity = gravity,
+        walkSpeed = capabilities.walkSpeed,
+        maxHorizontalSpeed = maxHorizontalSpeed,
+        apexRise = apexRise,
+        apexTime = apexTime,
+        launchAssumption = capabilities.useJumpPower
+            and "nominal launch speed equals active JumpPower"
+            or "constant-gravity launch speed derived from active JumpHeight",
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+function JumpModel.plan(fromSurface, toSurface, profile, config)
+    if type(profile) ~= "table" or profile.model ~= JUMP_MODEL_NAME
+        or profile.jumpingEnabled ~= true
+        or (profile.mode ~= "JumpPower" and profile.mode ~= "JumpHeight")
+        or not jumpModelFinite(profile.launchSpeed) or profile.launchSpeed <= 0
+        or not jumpModelFinite(profile.gravity) or profile.gravity <= 0
+        or not jumpModelFinite(profile.walkSpeed) or profile.walkSpeed < 0 then
+        return nil, jumpModelFailure("JUMP_PROFILE_INVALID", "INVALID_PROFILE")
+    end
+    local settings, settingsError = jumpModelSettings(config, profile.settings)
+    if not settings then return nil, settingsError end
+    if type(fromSurface) ~= "table" or type(toSurface) ~= "table" then
+        return nil, jumpModelFailure("JUMP_ENDPOINT_INVALID", "MISSING_ENDPOINT")
+    end
+    for _, key in ipairs({ "x", "y", "z" }) do
+        if not jumpModelFinite(fromSurface[key]) or not jumpModelFinite(toSurface[key]) then
+            return nil, jumpModelFailure("JUMP_ENDPOINT_INVALID", "NONFINITE_COORDINATE", key)
+        end
+    end
+    local dx, dy, dz = toSurface.x - fromSurface.x, toSurface.y - fromSurface.y, toSurface.z - fromSurface.z
+    local horizontal = math.sqrt(dx * dx + dz * dz)
+    if not jumpModelFinite(dx) or not jumpModelFinite(dy) or not jumpModelFinite(dz)
+        or not jumpModelFinite(horizontal) then
+        return nil, jumpModelFailure("JUMP_ENDPOINT_INVALID", "NONFINITE_DISPLACEMENT")
+    end
+    local function rejection(reason, details)
+        details = details or {}
+        details.reason = reason
+        details.model = JUMP_MODEL_NAME
+        details.horizontalDistance = horizontal
+        details.rise = dy
+        return nil, details
+    end
+    if horizontal > settings.maxJumpHorizontal then
+        return rejection("JUMP_DISTANCE_EXCEEDED", { maxJumpHorizontal = settings.maxJumpHorizontal })
+    end
+    if dy < -settings.maxSupportGap then
+        return rejection("JUMP_DROP_EXCEEDED", { maxSupportGap = settings.maxSupportGap })
+    end
+    if dy > settings.maxJumpRise then
+        return rejection("JUMP_RISE_EXCEEDED", { maxJumpRise = settings.maxJumpRise })
+    end
+
+    local v0, gravity = profile.launchSpeed, profile.gravity
+    local apexRise = v0 * v0 / (2 * gravity)
+    local apexTime = v0 / gravity
+    local allowedApexRise = apexRise - settings.jumpApexMargin
+    if not jumpModelFinite(apexRise) or not jumpModelFinite(apexTime) then
+        return rejection("JUMP_PROFILE_INVALID", { detailReason = "NONFINITE_MODEL" })
+    end
+    if dy > allowedApexRise then
+        return rejection("JUMP_APEX_EXCEEDED", {
+            apexRise = apexRise, allowedApexRise = allowedApexRise,
+            jumpApexMargin = settings.jumpApexMargin,
+        })
+    end
+    local discriminant = v0 * v0 - 2 * gravity * dy
+    if not jumpModelFinite(discriminant) then
+        return rejection("JUMP_TRAJECTORY_INVALID", { detailReason = "NONFINITE_DISCRIMINANT" })
+    end
+    -- The apex check proves the discriminant nonnegative mathematically.
+    -- Clamp only roundoff after that check, not a physically unreachable rise.
+    discriminant = math.max(0, discriminant)
+    local landingDescentSpeed = math.sqrt(discriminant)
+    local flightTime = (v0 + landingDescentSpeed) / gravity
+    if not jumpModelFinite(flightTime) or flightTime <= 0 then
+        return rejection("JUMP_TRAJECTORY_INVALID", { detailReason = "INVALID_FLIGHT_TIME" })
+    end
+    if flightTime > settings.maxJumpFlightSeconds then
+        return rejection("JUMP_FLIGHT_TIME_EXCEEDED", {
+            flightTime = flightTime, maxFlightSeconds = settings.maxJumpFlightSeconds,
+        })
+    end
+    local horizontalSpeed = horizontal / flightTime
+    local maxHorizontalSpeed = profile.walkSpeed * settings.jumpHorizontalSpeedFactor
+    if not jumpModelFinite(horizontalSpeed) or not jumpModelFinite(maxHorizontalSpeed) then
+        return rejection("JUMP_TRAJECTORY_INVALID", { detailReason = "NONFINITE_HORIZONTAL_SPEED" })
+    end
+    if horizontalSpeed > maxHorizontalSpeed then
+        return rejection("JUMP_HORIZONTAL_UNREACHABLE", {
+            horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+            flightTime = flightTime,
+        })
+    end
+    local maxVerticalSpeed = math.max(v0, landingDescentSpeed)
+    local maxTrajectorySpeed = math.sqrt(horizontalSpeed * horizontalSpeed + maxVerticalSpeed * maxVerticalSpeed)
+    if not jumpModelFinite(maxTrajectorySpeed) then
+        return rejection("JUMP_TRAJECTORY_INVALID", { detailReason = "NONFINITE_TRAJECTORY_SPEED" })
+    end
+    return {
+        model = JUMP_MODEL_NAME,
+        mode = profile.mode,
+        fromX = fromSurface.x, fromY = fromSurface.y, fromZ = fromSurface.z,
+        toX = toSurface.x, toY = toSurface.y, toZ = toSurface.z,
+        deltaX = dx, deltaY = dy, deltaZ = dz,
+        horizontalDistance = horizontal,
+        launchSpeed = v0, gravity = gravity, flightTime = flightTime,
+        horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+        apexRise = apexRise, apexTime = apexTime, apexAlpha = apexTime / flightTime,
+        allowedApexRise = allowedApexRise,
+        landingVerticalSpeed = -landingDescentSpeed,
+        maxTrajectorySpeed = maxTrajectorySpeed,
+        jumpApexMargin = settings.jumpApexMargin,
+        jumpHorizontalSpeedFactor = settings.jumpHorizontalSpeedFactor,
+        launchAssumption = profile.launchAssumption,
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+function JumpModel.point(plan, alpha)
+    if type(plan) ~= "table" or not jumpModelFinite(alpha) or alpha < 0 or alpha > 1 then
+        return nil, nil, nil, jumpModelFailure("JUMP_TRAJECTORY_INVALID", "INVALID_SAMPLE_ALPHA")
+    end
+    if alpha == 0 then return plan.fromX, plan.fromY, plan.fromZ end
+    if alpha == 1 then return plan.toX, plan.toY, plan.toZ end
+    local time = plan.flightTime * alpha
+    return plan.fromX + plan.deltaX * alpha,
+        plan.fromY + plan.launchSpeed * time - 0.5 * plan.gravity * time * time,
+        plan.fromZ + plan.deltaZ * alpha
+end
+
+function JumpModel.sampleAlphas(plan, config)
+    if type(plan) ~= "table" or plan.model ~= JUMP_MODEL_NAME
+        or not jumpModelFinite(plan.flightTime) or plan.flightTime <= 0
+        or not jumpModelFinite(plan.maxTrajectorySpeed) or plan.maxTrajectorySpeed < 0
+        or not jumpModelFinite(plan.apexTime) or plan.apexTime <= 0 then
+        return nil, jumpModelFailure("JUMP_TRAJECTORY_INVALID", "INVALID_SAMPLING_PLAN")
+    end
+    local settings, settingsError = jumpModelSettings(config, plan.settings)
+    if not settings then return nil, settingsError end
+    if plan.flightTime > settings.maxJumpFlightSeconds then
+        return nil, {
+            reason = "JUMP_FLIGHT_TIME_EXCEEDED", model = JUMP_MODEL_NAME,
+            flightTime = plan.flightTime, maxFlightSeconds = settings.maxJumpFlightSeconds,
+        }
+    end
+    local temporalSegments = plan.flightTime / settings.jumpMaxTimeStep
+    local spatialSegments = plan.flightTime * plan.maxTrajectorySpeed / settings.jumpClearanceStep
+    local requiredSegments = math.max(1, temporalSegments, spatialSegments)
+    if not jumpModelFinite(requiredSegments) or requiredSegments > settings.jumpMaxSamples - 1 then
+        return nil, {
+            reason = "JUMP_SAMPLING_BUDGET_EXCEEDED", model = JUMP_MODEL_NAME,
+            requiredSegments = requiredSegments, maxSamples = settings.jumpMaxSamples,
+        }
+    end
+    local segments = math.ceil(requiredSegments)
+    local apexAlpha = plan.apexTime / plan.flightTime
+    if not jumpModelFinite(apexAlpha) or apexAlpha < 0 or apexAlpha > 1 then
+        return nil, jumpModelFailure("JUMP_TRAJECTORY_INVALID", "APEX_OUTSIDE_FLIGHT")
+    end
+    local nearestIndex = math.floor(apexAlpha * segments + 0.5)
+    local nearestAlpha = nearestIndex / segments
+    local replaceIndex = nil
+    if nearestIndex > 0 and nearestIndex < segments
+        and math.abs(nearestAlpha - apexAlpha) <= 1e-12 then
+        replaceIndex = nearestIndex
+    end
+    local addApex = apexAlpha > 0 and apexAlpha < 1 and replaceIndex == nil
+    local sampleCount = segments + 1 + (addApex and 1 or 0)
+    if sampleCount > settings.jumpMaxSamples then
+        return nil, {
+            reason = "JUMP_SAMPLING_BUDGET_EXCEEDED", model = JUMP_MODEL_NAME,
+            requiredSamples = sampleCount, maxSamples = settings.jumpMaxSamples,
+        }
+    end
+    local alphas = {}
+    for index = 0, segments do
+        local alpha = index / segments
+        if replaceIndex == index and index > 0 and index < segments then alpha = apexAlpha end
+        alphas[#alphas + 1] = alpha
+    end
+    if addApex then alphas[#alphas + 1] = apexAlpha; table.sort(alphas) end
+    return alphas
+end
+-- END JUMP MODEL
+
+-- BEGIN FALL MODEL
+-- Character-aware nominal FALL model. No movement commands or world queries.
+-- Assumes zero vertical speed after a separately validated ledge exit.
+local FallModel = {}
+
+local FALL_MODEL_NAME = "nominal-ledge-fall"
+local FALL_MODEL_DEFAULTS = {
+    maxFallDrop = 28,
+    maxFallHorizontal = 12,
+    fallHorizontalSpeedFactor = 0.85,
+    maxFallFlightSeconds = 2,
+    fallMaxTimeStep = 1 / 30,
+    fallClearanceStep = 2,
+    fallMaxSamples = 160,
+}
+
+local function fallModelFinite(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+local function fallModelFailure(reason, detail, field)
+    return { reason = reason, detailReason = detail, field = field, model = FALL_MODEL_NAME }
+end
+
+local function fallModelSettings(config, base)
+    if config ~= nil and type(config) ~= "table" then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "EXPECTED_TABLE", "config")
+    end
+    local settings = {}
+    for key, default in pairs(FALL_MODEL_DEFAULTS) do
+        local value = type(base) == "table" and base[key] or nil
+        if value == nil then value = default end
+        if config and config[key] ~= nil then value = config[key] end
+        if not fallModelFinite(value) then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NONFINITE_SETTING", key)
+        end
+        settings[key] = value
+    end
+    for _, key in ipairs({ "maxFallDrop", "maxFallHorizontal" }) do
+        if settings[key] < 0 then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NEGATIVE_SETTING", key)
+        end
+    end
+    for _, key in ipairs({ "maxFallFlightSeconds", "fallMaxTimeStep", "fallClearanceStep" }) do
+        if settings[key] <= 0 then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NONPOSITIVE_SETTING", key)
+        end
+    end
+    if settings.fallHorizontalSpeedFactor <= 0 or settings.fallHorizontalSpeedFactor > 1 then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "SPEED_FACTOR_OUT_OF_RANGE", "fallHorizontalSpeedFactor")
+    end
+    if settings.fallMaxSamples < 2 or settings.fallMaxSamples > 4096
+        or settings.fallMaxSamples ~= math.floor(settings.fallMaxSamples) then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "SAMPLE_LIMIT_OUT_OF_RANGE", "fallMaxSamples")
+    end
+    return settings
+end
+
+function FallModel.profile(capabilities, config)
+    local settings, settingsError = fallModelSettings(config)
+    if not settings then return nil, settingsError end
+    if type(capabilities) ~= "table" then
+        return nil, fallModelFailure("FALL_CAPABILITY_UNKNOWN", "MISSING_SNAPSHOT", "characterCapabilities")
+    end
+    -- Falling does not consume the active jump setting or require Jumping enabled.
+    for _, field in ipairs({ "gravity", "walkSpeed" }) do
+        local value = capabilities[field]
+        if value == nil then
+            return nil, fallModelFailure("FALL_CAPABILITY_UNKNOWN", "MISSING_VALUE", field)
+        end
+        if not fallModelFinite(value) then
+            return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONFINITE_VALUE", field)
+        end
+    end
+    if capabilities.gravity <= 0 then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONPOSITIVE_GRAVITY", "gravity")
+    end
+    if capabilities.walkSpeed < 0 then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NEGATIVE_WALK_SPEED", "walkSpeed")
+    end
+    local maxHorizontalSpeed = capabilities.walkSpeed * settings.fallHorizontalSpeedFactor
+    if not fallModelFinite(maxHorizontalSpeed) then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONFINITE_SPEED_LIMIT", "walkSpeed")
+    end
+    return {
+        model = FALL_MODEL_NAME, mode = "FALL",
+        gravity = capabilities.gravity,
+        walkSpeed = capabilities.walkSpeed,
+        maxHorizontalSpeed = maxHorizontalSpeed,
+        initialVerticalSpeed = 0, launchSpeed = 0,
+        launchAssumption = "zero vertical speed at a validated ledge exit under constant gravity",
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+function FallModel.plan(takeoff, destination, profile, config)
+    if type(profile) ~= "table" or profile.model ~= FALL_MODEL_NAME
+        or not fallModelFinite(profile.gravity) or profile.gravity <= 0
+        or not fallModelFinite(profile.walkSpeed) or profile.walkSpeed < 0 then
+        return nil, fallModelFailure("FALL_PROFILE_INVALID", "INVALID_PROFILE")
+    end
+    local settings, settingsError = fallModelSettings(config, profile.settings)
+    if not settings then return nil, settingsError end
+    if type(takeoff) ~= "table" or type(destination) ~= "table" then
+        return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "MISSING_ENDPOINT")
+    end
+    for _, key in ipairs({ "x", "y", "z" }) do
+        if not fallModelFinite(takeoff[key]) or not fallModelFinite(destination[key]) then
+            return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "NONFINITE_COORDINATE", key)
+        end
+    end
+    local dx = destination.x - takeoff.x
+    local dy = destination.y - takeoff.y
+    local dz = destination.z - takeoff.z
+    local horizontal = math.sqrt(dx * dx + dz * dz)
+    if not fallModelFinite(dx) or not fallModelFinite(dy) or not fallModelFinite(dz)
+        or not fallModelFinite(horizontal) then
+        return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "NONFINITE_DISPLACEMENT")
+    end
+    local drop = -dy
+    local function rejection(reason, details)
+        details = details or {}
+        details.reason = reason
+        details.model = FALL_MODEL_NAME
+        details.horizontalDistance = horizontal
+        details.verticalDelta = dy
+        details.drop = drop
+        return nil, details
+    end
+    if drop <= 0 then return rejection("FALL_NOT_DOWNWARD") end
+    if drop > settings.maxFallDrop then
+        return rejection("FALL_DROP_EXCEEDED", { maxFallDrop = settings.maxFallDrop })
+    end
+    if horizontal > settings.maxFallHorizontal then
+        return rejection("FALL_DISTANCE_EXCEEDED", { maxFallHorizontal = settings.maxFallHorizontal })
+    end
+
+    -- y(t)=y0-g*t^2/2. The only positive landing time has zero vertical launch.
+    local flightTime = math.sqrt((2 * drop) / profile.gravity)
+    if not fallModelFinite(flightTime) or flightTime <= 0 then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "INVALID_FLIGHT_TIME" })
+    end
+    if flightTime > settings.maxFallFlightSeconds then
+        return rejection("FALL_FLIGHT_TIME_EXCEEDED", {
+            flightTime = flightTime, maxFlightSeconds = settings.maxFallFlightSeconds,
+        })
+    end
+    local horizontalSpeed = horizontal / flightTime
+    local maxHorizontalSpeed = profile.walkSpeed * settings.fallHorizontalSpeedFactor
+    if not fallModelFinite(horizontalSpeed) or not fallModelFinite(maxHorizontalSpeed) then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "NONFINITE_HORIZONTAL_SPEED" })
+    end
+    if horizontalSpeed > maxHorizontalSpeed then
+        return rejection("FALL_HORIZONTAL_UNREACHABLE", {
+            horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+            flightTime = flightTime,
+        })
+    end
+    local landingDownSpeed = profile.gravity * flightTime
+    local maxTrajectorySpeed = math.sqrt(horizontalSpeed * horizontalSpeed
+        + landingDownSpeed * landingDownSpeed)
+    if not fallModelFinite(landingDownSpeed) or not fallModelFinite(maxTrajectorySpeed) then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "NONFINITE_TRAJECTORY_SPEED" })
+    end
+    return {
+        model = FALL_MODEL_NAME, mode = "FALL",
+        fromX = takeoff.x, fromY = takeoff.y, fromZ = takeoff.z,
+        toX = destination.x, toY = destination.y, toZ = destination.z,
+        deltaX = dx, deltaY = dy, deltaZ = dz,
+        drop = drop, horizontalDistance = horizontal,
+        gravity = profile.gravity,
+        initialVerticalSpeed = 0, launchSpeed = 0,
+        flightTime = flightTime,
+        horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+        landingVerticalSpeed = -landingDownSpeed,
+        maxTrajectorySpeed = maxTrajectorySpeed,
+        fallHorizontalSpeedFactor = settings.fallHorizontalSpeedFactor,
+        launchAssumption = profile.launchAssumption
+            or "zero vertical speed at a validated ledge exit under constant gravity",
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+local function fallModelValidTrajectory(plan)
+    if type(plan) ~= "table" or plan.model ~= FALL_MODEL_NAME
+        or not fallModelFinite(plan.drop) or plan.drop <= 0
+        or not fallModelFinite(plan.gravity) or plan.gravity <= 0
+        or not fallModelFinite(plan.flightTime) or plan.flightTime <= 0 then
+        return false
+    end
+    for _, key in ipairs({ "fromX", "fromY", "fromZ", "toX", "toY", "toZ",
+        "deltaX", "deltaY", "deltaZ" }) do
+        if not fallModelFinite(plan[key]) then return false end
+    end
+    return true
+end
+
+function FallModel.point(plan, alpha)
+    if not fallModelValidTrajectory(plan)
+        or not fallModelFinite(alpha) or alpha < 0 or alpha > 1 then
+        return nil, nil, nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "INVALID_SAMPLE")
+    end
+    if alpha == 0 then return plan.fromX, plan.fromY, plan.fromZ end
+    if alpha == 1 then return plan.toX, plan.toY, plan.toZ end
+    -- Since t=alpha*T and g*T^2/2=drop, this is the same time-based fall curve.
+    -- Using drop here also avoids an unnecessarily large intermediate product.
+    local x = plan.fromX + plan.deltaX * alpha
+    local y = plan.fromY - plan.drop * alpha * alpha
+    local z = plan.fromZ + plan.deltaZ * alpha
+    if not fallModelFinite(x) or not fallModelFinite(y) or not fallModelFinite(z) then
+        return nil, nil, nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "NONFINITE_SAMPLE")
+    end
+    return x, y, z
+end
+
+function FallModel.sampleAlphas(plan, config)
+    if not fallModelValidTrajectory(plan)
+        or not fallModelFinite(plan.maxTrajectorySpeed) or plan.maxTrajectorySpeed < 0 then
+        return nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "INVALID_SAMPLING_PLAN")
+    end
+    local settings, settingsError = fallModelSettings(config, plan.settings)
+    if not settings then return nil, settingsError end
+    if plan.flightTime > settings.maxFallFlightSeconds then
+        return nil, {
+            reason = "FALL_FLIGHT_TIME_EXCEEDED", model = FALL_MODEL_NAME,
+            flightTime = plan.flightTime, maxFlightSeconds = settings.maxFallFlightSeconds,
+        }
+    end
+    -- Velocity magnitude increases throughout this zero-vertical-launch fall,
+    -- so its landing value is a conservative bound for every sample interval.
+    local temporalSegments = plan.flightTime / settings.fallMaxTimeStep
+    local spatialSegments = plan.flightTime * plan.maxTrajectorySpeed / settings.fallClearanceStep
+    local requiredSegments = math.max(1, temporalSegments, spatialSegments)
+    if not fallModelFinite(requiredSegments) or requiredSegments > settings.fallMaxSamples - 1 then
+        return nil, {
+            reason = "FALL_SAMPLING_BUDGET_EXCEEDED", model = FALL_MODEL_NAME,
+            requiredSegments = requiredSegments, maxSamples = settings.fallMaxSamples,
+        }
+    end
+    local segments = math.ceil(requiredSegments)
+    local alphas = {}
+    for index = 0, segments do alphas[#alphas + 1] = index / segments end
+    return alphas
+end
+-- END FALL MODEL
+
+local AdapterModule
+do
+--[[
+    SproutFinder Fix42-A: Bee Swarm World Adapter
+    Source style: Standard Lua 5.1-compatible syntax.
+    Runtime target: Roblox client environment (Delta).
+
+    This module adapts Roblox world queries to the plain-table contract used by
+    SproutFinder_Fix42A_NavigationGraph.lua. It does not use Luau-only syntax.
+
+    IMPORTANT LIMITS
+      * This is a generic terrain adapter, not a verified map-specific BSS map.
+      * It samples collidable BaseParts and recognizes TrussParts or parts with
+        the boolean Attribute "Climbable" as climbable.
+      * It does not assume arbitrary walls can be climbed.
+      * A route edge is an estimate until movement validation confirms it.
+      * FlowerTop parts are excluded from raycasts and overlap queries. A
+        DescendantAdded listener also tracks newly-created FlowerTop instances.
+]]
+
+local Adapter = {}
+Adapter.VERSION = "42-A.Adapter.2.5"
+Adapter.JumpModel = JumpModel
+Adapter.FallModel = FallModel
+
+local function isFinite(value)
+    return type(value) == "number"
+       and value == value
+       and value ~= math.huge
+       and value ~= -math.huge
+end
+
+local function vectorDistance(a, b)
+    local delta = b - a
+    return delta.Magnitude
+end
+
+local function contains(list, item)
+    local i
+    for i = 1, #list do
+        if list[i] == item then return true end
+    end
+    return false
+end
+
+local function isBasePart(instance)
+    return instance and instance:IsA("BasePart")
+end
+
+local function isFlowerTop(instance)
+    return isBasePart(instance) and instance.Name == "FlowerTop"
+end
+
+local function hasLadderSurface(instance)
+    -- Roblox SurfaceType does not define Ladder. TrussParts and explicit
+    -- Climbable attributes are the supported signals.
+    return false
+end
+
+local function isClimbable(instance)
+    if not isBasePart(instance) then return false end
+    if instance:IsA("TrussPart") then return true, "TrussPart" end
+    local ok, attribute = pcall(function()
+        return instance:GetAttribute("Climbable")
+    end)
+    if ok and attribute == true then return true, "ClimbableAttribute" end
+    return false, nil
+end
+
+-- Return the nearest ancestor model that represents a character or humanoid NPC.
+-- Such models must never be accepted as supporting ground, even if a body part
+-- has CanCollide enabled by an avatar or executor-specific collision setup.
+local function findHumanoidModel(instance)
+    local current = instance
+    while current and current ~= game do
+        if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+            return current
+        end
+        current = current.Parent
+    end
+    return nil
+end
+
+local function makeRaycastParams(exclusions)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions
+    params.IgnoreWater = true
+    return params
+end
+
+local function makeOverlapParams(exclusions)
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions
+    params.MaxParts = 100
+    return params
+end
+
+function Adapter.new(options)
+    options = options or {}
+    local workspaceRef = options.workspace or workspace
+    local character = options.character
+    local characterCapabilities = {}
+    if type(options.characterCapabilities) == "table" then
+        for _, key in ipairs({"useJumpPower", "jumpPower", "jumpHeight", "walkSpeed",
+            "gravity", "jumpingEnabled", "mode"}) do
+            characterCapabilities[key] = options.characterCapabilities[key]
+        end
+    end
+
+    local self = {
+        workspace = workspaceRef,
+        character = character,
+        characterCapabilities = characterCapabilities,
+        climbDiagnostics = { checks = 0, candidates = 0, accepted = 0, failuresByReason = {}, examples = {} },
+        flowerTopParts = {},
+        flowerTopSet = {},
+        connections = {},
+        closed = false,
+        supportDiagnostics = {
+            probes = 0, skippedNonCollidable = 0, skippedHumanoids = 0,
+            failuresByReason = {},
+        },
+        settings = {
+            minY = options.minY or -20,
+            maxY = options.maxY or 300,
+            verticalRayStep = options.verticalRayStep or 18,
+            maxRayLayers = options.maxRayLayers or 12,
+            bodyWidth = options.bodyWidth or 3.5,
+            bodyHeight = options.bodyHeight or 5.5,
+            clearanceStep = options.clearanceStep or 3,
+            climbSearchWidth = options.climbSearchWidth or 5,
+            climbSearchHeight = options.climbSearchHeight or 8,
+            climbMaxTiltDegrees = options.climbMaxTiltDegrees or 10,
+            climbMaxApproachDistance = options.climbMaxApproachDistance or 8,
+            climbEndpointSlack = options.climbEndpointSlack or 1,
+            climbContactPadding = options.climbContactPadding or 0.05,
+            maxClimbCandidates = options.maxClimbCandidates or 12,
+            groundProbeDepth = options.groundProbeDepth or 5,
+        },
+    }
+
+    function self:_addFlowerTop(instance)
+        if isFlowerTop(instance) and not self.flowerTopSet[instance] then
+            self.flowerTopSet[instance] = true
+            self.flowerTopParts[#self.flowerTopParts + 1] = instance
+        end
+    end
+
+    function self:_refreshCharacter(newCharacter)
+        if newCharacter ~= nil then
+            self.character = newCharacter
+            return
+        end
+        -- Character instances can change after respawn while a graph scan is running.
+        -- Always use the current LocalPlayer character for self-exclusion.
+        pcall(function()
+            local localPlayer = game:GetService("Players").LocalPlayer
+            if localPlayer and localPlayer.Character then
+                self.character = localPlayer.Character
+            end
+        end)
+    end
+
+    function self:_exclusions(extra)
+        self:_refreshCharacter()
+        local result = {}
+        local i, instance
+        for i = 1, #self.flowerTopParts do
+            instance = self.flowerTopParts[i]
+            if instance and instance.Parent then
+                result[#result + 1] = instance
+            end
+        end
+        if self.character and self.character.Parent then
+            result[#result + 1] = self.character
+        end
+        if type(extra) == "table" then
+            for i = 1, #extra do
+                instance = extra[i]
+                if instance and not contains(result, instance) then
+                    result[#result + 1] = instance
+                end
+            end
+        end
+        return result
+    end
+
+    function self:_raycast(origin, direction, extraExclusions)
+        local exclusions = self:_exclusions(extraExclusions)
+        local attempts = 0
+        while attempts < 20 do
+            attempts = attempts + 1
+            local result = self.workspace:Raycast(
+                origin,
+                direction,
+                makeRaycastParams(exclusions)
+            )
+            if not result then return nil end
+            if isFlowerTop(result.Instance) then
+                self:_addFlowerTop(result.Instance)
+                exclusions[#exclusions + 1] = result.Instance
+            else
+                -- Be defensive if the character changed between building the
+                -- exclusion list and receiving this raycast result.
+                local hitCharacter = findHumanoidModel(result.Instance)
+                if hitCharacter and hitCharacter == self.character then
+                    exclusions[#exclusions + 1] = hitCharacter
+                else
+                    return result
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Support queries may see decorations or avatar bodies before real ground.
+    -- Only those non-ground hits are skipped; a solid invalid surface is final.
+    -- Obstruction raycasts intentionally keep their original filtering policy.
+    function self:_probeSupport(expectedPosition, config, options)
+        config, options = config or {}, options or {}
+        local probeUp = options.probeUp or 2
+        local probeLength = options.probeLength or 5
+        local maxAttempts = options.maxAttempts
+        if not isFinite(maxAttempts) or maxAttempts < 1 then maxAttempts = 16 end
+        maxAttempts = math.min(16, math.floor(maxAttempts))
+        local origin = expectedPosition + Vector3.new(0, probeUp, 0)
+        local direction = Vector3.new(0, -probeLength, 0)
+        local excluded, ignored = {}, {}
+        local diagnostic = {
+            expectedY = expectedPosition.Y,
+            probeX = expectedPosition.X, probeY = expectedPosition.Y, probeZ = expectedPosition.Z,
+            minNormalY = config.minNormalY or 0.70,
+            maxHeightError = config.maxSupportGap or 2,
+            attempts = 0, skippedNonCollidable = 0, skippedHumanoids = 0,
+        }
+        local counters = self.supportDiagnostics
+        counters.probes = counters.probes + 1
+        local function finish(hit, reason)
+            diagnostic.reason = reason
+            counters.skippedNonCollidable = counters.skippedNonCollidable + diagnostic.skippedNonCollidable
+            counters.skippedHumanoids = counters.skippedHumanoids + diagnostic.skippedHumanoids
+            if reason then
+                counters.failuresByReason[reason] = (counters.failuresByReason[reason] or 0) + 1
+            end
+            return hit, diagnostic
+        end
+        for attempt = 1, maxAttempts do
+            diagnostic.attempts = attempt
+            local hit = self:_raycast(origin, direction, excluded)
+            if not hit then
+                diagnostic.partName, diagnostic.partClass, diagnostic.partPath = nil, nil, nil
+                diagnostic.hitY, diagnostic.heightDifference, diagnostic.normalY = nil, nil, nil
+                return finish(nil, "NO_HIT")
+            end
+            local part = hit.Instance
+            diagnostic.partName = part and part.Name or nil
+            diagnostic.partClass = part and part.ClassName or nil
+            diagnostic.partPath = nil
+            if part then
+                local pathOk, path = pcall(function() return part:GetFullName() end)
+                if pathOk then diagnostic.partPath = path end
+            end
+            diagnostic.hitY = hit.Position.Y
+            diagnostic.heightDifference = hit.Position.Y - expectedPosition.Y
+            diagnostic.normalY = hit.Normal.Y
+            if not isBasePart(part) then return finish(nil, "INVALID_GROUND_OBJECT") end
+            local humanoidModel = findHumanoidModel(part)
+            local skip = humanoidModel or (not part.CanCollide and part or nil)
+            if skip then
+                if ignored[skip] then
+                    diagnostic.repeatedIgnoredHit = true
+                    return finish(nil, "LIMIT_EXHAUSTED")
+                end
+                ignored[skip] = true
+                excluded[#excluded + 1] = skip
+                diagnostic.lastIgnoredPartName = part.Name
+                diagnostic.lastIgnoredPartClass = part.ClassName
+                if humanoidModel then
+                    diagnostic.skippedHumanoids = diagnostic.skippedHumanoids + 1
+                else
+                    diagnostic.skippedNonCollidable = diagnostic.skippedNonCollidable + 1
+                end
+            elseif hit.Normal.Y < diagnostic.minNormalY then
+                return finish(nil, "TOO_STEEP")
+            elseif math.abs(diagnostic.heightDifference) > diagnostic.maxHeightError then
+                return finish(nil, "HEIGHT_MISMATCH")
+            else
+                return finish(hit, nil)
+            end
+        end
+        return finish(nil, "LIMIT_EXHAUSTED")
+    end
+
+    local function supportFailure(parentReason, diagnostic, sample, samples)
+        local metadata = {}
+        for key, value in pairs(diagnostic) do metadata[key] = value end
+        metadata.detailReason = diagnostic.reason
+        metadata.reason = parentReason
+        metadata.sample, metadata.samples = sample, samples
+        return metadata
+    end
+
+    -- Probe through non-collidable/decorative hits instead of treating the
+    -- first raycast result as the player's supporting floor.
+    function self:findWalkableGround(rootPosition, config)
+        config = config or {}
+        local origin = rootPosition + Vector3.new(0, 2, 0)
+        local direction = Vector3.new(0, -16, 0)
+        local excluded = {}
+        local lastReason = "NoRaycastHit"
+        local attempt
+        for attempt = 1, 16 do
+            local hit = self:_raycast(origin, direction, excluded)
+            if not hit then break end
+            local part = hit.Instance
+            local verticalGap = rootPosition.Y - hit.Position.Y
+            local humanoidModel = findHumanoidModel(part)
+            if humanoidModel then
+                lastReason = "CharacterModelHit:" .. tostring(humanoidModel.Name)
+                if not contains(excluded, humanoidModel) then
+                    excluded[#excluded + 1] = humanoidModel
+                else
+                    excluded[#excluded + 1] = part
+                end
+            elseif isBasePart(part) and part.CanCollide
+                and hit.Normal.Y >= (config.minNormalY or 0.70)
+                and verticalGap >= -1 and verticalGap <= (config.maxGroundGap or 8) then
+                return hit, {
+                    partName = part.Name,
+                    normalY = hit.Normal.Y,
+                    verticalGap = verticalGap,
+                    attempts = attempt,
+                    skippedHits = attempt - 1,
+                }
+            else
+                if not isBasePart(part) or not part.CanCollide then
+                    lastReason = "NonCollidableHit:" .. tostring(part and part.Name)
+                elseif hit.Normal.Y < (config.minNormalY or 0.70) then
+                    lastReason = "SurfaceTooSteep:normalY=" .. tostring(hit.Normal.Y)
+                elseif verticalGap > (config.maxGroundGap or 8) then
+                    lastReason = "GroundTooFar:gap=" .. tostring(verticalGap)
+                else
+                    lastReason = "InvalidGroundHit"
+                end
+                excluded[#excluded + 1] = part
+            end
+        end
+        return nil, lastReason
+    end
+
+    function self:sampleSurfaces(x, z, config)
+        if not isFinite(x) or not isFinite(z) then return {} end
+        local topY = math.min(self.settings.maxY, config.maxY or self.settings.maxY)
+        local bottomY = math.max(self.settings.minY, config.minY or self.settings.minY)
+        if topY <= bottomY then return {} end
+
+        local found = {}
+        local excluded = {}
+        local origin = Vector3.new(x, topY, z)
+        local direction = Vector3.new(0, -(topY - bottomY), 0)
+        local layer
+
+        for layer = 1, self.settings.maxRayLayers do
+            local result = self:_raycast(origin, direction, excluded)
+            if not result then break end
+
+            local part = result.Instance
+            if isFlowerTop(part) then
+                self:_addFlowerTop(part)
+                excluded[#excluded + 1] = part
+            else
+                excluded[#excluded + 1] = part
+                if isBasePart(part) and part.CanCollide and not findHumanoidModel(part)
+                   and result.Normal.Y >= (config.minNormalY or 0.70) then
+                    local position = result.Position
+                    local headroom = self.workspace:GetPartBoundsInBox(
+                        CFrame.new(position + Vector3.new(0, self.settings.bodyHeight * 0.5 + 0.15, 0)),
+                        Vector3.new(self.settings.bodyWidth, self.settings.bodyHeight, self.settings.bodyWidth),
+                        makeOverlapParams(self:_exclusions({part}))
+                    )
+                    local clear = true
+                    for _, obstruction in ipairs(headroom) do
+                        if obstruction.CanCollide and not isFlowerTop(obstruction)
+                            and not findHumanoidModel(obstruction) then
+                            clear = false
+                            break
+                        end
+                    end
+                    found[#found + 1] = {
+                        x = position.X,
+                        y = position.Y,
+                        z = position.Z,
+                        nx = result.Normal.X,
+                        ny = result.Normal.Y,
+                        nz = result.Normal.Z,
+                        clear = clear,
+                        flowerTop = false,
+                        instanceName = part.Name,
+                        name = part.Name,
+                        surfaceKey = part:GetFullName(),
+                        metadata = { part = part, material = tostring(part.Material) },
+                    }
+                end
+            end
+
+            if #found >= (config.maxSurfacesPerCell or 8) then break end
+            local hitY = result.Position.Y
+            origin = Vector3.new(x, hitY - 0.05, z)
+            direction = Vector3.new(0, -(hitY - bottomY), 0)
+            if direction.Y >= 0 then break end
+        end
+        return found
+    end
+
+    -- JUMP/FALL obstacle rays keep both support parts queryable. Decorations must
+    -- not conceal a solid platform underside or wall farther along the ray.
+    function self:_raycastSolid(origin, direction, kind)
+        kind = kind == "FALL" and "FALL" or "JUMP"
+        local excluded, ignored = {}, {}
+        for attempt = 1, 16 do
+            local hit = self:_raycast(origin, direction, excluded)
+            if not hit then return nil end
+            local part = hit.Instance
+            if not isBasePart(part) then
+                return nil, { reason = kind .. "_OBSTACLE_QUERY_INVALID", detailReason = "INVALID_HIT_OBJECT" }
+            end
+            if part.CanCollide then return hit end
+            if ignored[part] then
+                return nil, { reason = kind .. "_OBSTACLE_QUERY_EXHAUSTED", detailReason = "REPEATED_IGNORED_HIT" }
+            end
+            ignored[part] = true
+            excluded[#excluded + 1] = part
+        end
+        return nil, { reason = kind .. "_OBSTACLE_QUERY_EXHAUSTED", detailReason = "FILTER_LIMIT" }
+    end
+
+    function self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, kind)
+        local model = kind == "FALL" and FallModel or JumpModel
+        if type(trajectory) ~= "table" then
+            return false, { reason = kind .. "_PLAN_REQUIRED" }
+        end
+        local alphas, samplingError = model.sampleAlphas(trajectory, config)
+        if not alphas then return false, samplingError end
+        trajectory.sampleCount = #alphas
+        local width, height = self.settings.bodyWidth, self.settings.bodyHeight
+        local offsets = {
+            Vector3.new(0, height * 0.25, 0),
+            Vector3.new(0, height * 0.65, 0),
+            Vector3.new(0, height * 0.95, 0),
+            Vector3.new(width * 0.42, height * 0.55, 0),
+            Vector3.new(-width * 0.42, height * 0.55, 0),
+            Vector3.new(0, height * 0.55, width * 0.42),
+            Vector3.new(0, height * 0.55, -width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, -width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, -width * 0.42),
+        }
+        -- This low center ray prevents a thin support floor from passing below
+        -- torso-height rays during descent. It is still a sampled body model.
+        if kind == "FALL" then offsets[#offsets + 1] = Vector3.new(0, 0.15, 0) end
+        local previousPoint
+        for index, alpha in ipairs(alphas) do
+            local x, y, z, pointError = model.point(trajectory, alpha)
+            if not isFinite(x) or not isFinite(y) or not isFinite(z) then
+                return false, pointError or { reason = kind .. "_TRAJECTORY_INVALID" }
+            end
+            local point = Vector3.new(x, y, z)
+            if previousPoint then
+                for _, offset in ipairs(offsets) do
+                    local rayStart = previousPoint + offset
+                    local rayDirection = point + offset - rayStart
+                    if rayDirection.Magnitude > 0 then
+                        local obstruction, queryError = self:_raycastSolid(rayStart, rayDirection, kind)
+                        if queryError then return false, queryError end
+                        if obstruction then
+                            return false, {
+                                reason = "RAYCAST_BLOCKED", part = obstruction.Instance,
+                                trajectorySample = index, trajectorySamples = #alphas,
+                                trajectoryTime = alpha * trajectory.flightTime,
+                                pathX = x, pathY = y, pathZ = z,
+                            }
+                        end
+                    end
+                end
+            end
+            -- Bounding-box overlaps are deliberately coarse. Exclude the
+            -- supporting shapes here to avoid wedge-box false positives;
+            -- the exact-geometry rays above still test those shapes.
+            local parts = self.workspace:GetPartBoundsInBox(
+                CFrame.new(point + Vector3.new(0, height * 0.55, 0)),
+                Vector3.new(width, height, width),
+                makeOverlapParams(self:_exclusions(supportParts))
+            )
+            for _, part in ipairs(parts) do
+                if isFlowerTop(part) then
+                    self:_addFlowerTop(part)
+                elseif part.CanCollide and findHumanoidModel(part) ~= self.character then
+                    return false, {
+                        reason = "COLLISION", part = part,
+                        trajectorySample = index, trajectorySamples = #alphas,
+                        trajectoryTime = alpha * trajectory.flightTime,
+                        pathX = x, pathY = y, pathZ = z,
+                    }
+                end
+            end
+            previousPoint = point
+        end
+        return true
+    end
+
+    function self:_jumpClear(fromPosition, toPosition, trajectory, config, supportParts)
+        return self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, "JUMP")
+    end
+
+    function self:_fallClear(fromPosition, toPosition, trajectory, config, supportParts)
+        return self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, "FALL")
+    end
+
+    function self:_segmentClear(fromPosition, toPosition, kind, supportParts, trajectory, config)
+        if kind == "JUMP" then
+            return self:_jumpClear(fromPosition, toPosition, trajectory, config or {}, supportParts)
+        elseif kind == "FALL" then
+            return self:_fallClear(fromPosition, toPosition, trajectory, config or {}, supportParts)
+        end
+        local delta = toPosition - fromPosition
+        local horizontal = Vector3.new(delta.X, 0, delta.Z)
+        local horizontalLength = horizontal.Magnitude
+        local step = self.settings.clearanceStep
+        local sampleCount = math.max(1, math.ceil(math.max(horizontalLength, math.abs(delta.Y)) / step))
+        local width = self.settings.bodyWidth
+        local height = self.settings.bodyHeight
+        local offsets = {
+            Vector3.new(0, height * 0.25, 0),
+            Vector3.new(0, height * 0.65, 0),
+            Vector3.new(0, height * 0.95, 0),
+            Vector3.new(width * 0.42, height * 0.55, 0),
+            Vector3.new(-width * 0.42, height * 0.55, 0),
+            Vector3.new(0, height * 0.55, width * 0.42),
+            Vector3.new(0, height * 0.55, -width * 0.42),
+        }
+        local i, j
+        local previousPoint = nil
+        for i = 0, sampleCount do
+            local alpha = i / sampleCount
+            local point = fromPosition:Lerp(toPosition, alpha)
+
+            for j = 1, #offsets do
+                local offset = offsets[j]
+                if previousPoint then
+                    local rayStart = previousPoint + offset
+                    local rayEnd = point + offset
+                    local rayDirection = rayEnd - rayStart
+                    if rayDirection.Magnitude > 0 then
+                        local obstruction = self:_raycast(rayStart, rayDirection, supportParts)
+                        if obstruction and obstruction.Instance.CanCollide then
+                            return false, { reason = "RAYCAST_BLOCKED", part = obstruction.Instance }
+                        end
+                    end
+                end
+            end
+
+            local boxCenter = point + Vector3.new(0, height * 0.55, 0)
+            local parts = self.workspace:GetPartBoundsInBox(
+                CFrame.new(boxCenter),
+                Vector3.new(width, height, width),
+                makeOverlapParams(self:_exclusions(supportParts))
+            )
+            local partIndex, part
+            for partIndex = 1, #parts do
+                part = parts[partIndex]
+                if isFlowerTop(part) then
+                    self:_addFlowerTop(part)
+                else
+                    local hitCharacter = findHumanoidModel(part)
+                    -- The local avatar is not world geometry. Ignore its body
+                    -- parts in overlap checks, even if CanCollide is enabled.
+                    if part.CanCollide and hitCharacter ~= self.character then
+                        return false, {
+                            reason = "COLLISION",
+                            part = part,
+                            model = hitCharacter,
+                            fullName = part:GetFullName(),
+                        }
+                    end
+                end
+            end
+            previousPoint = point
+        end
+        return true
+    end
+
+    -- Keep all solid geometry queryable along the supported approach, including
+    -- source/landing shapes omitted from coarse overlap boxes for wedge accuracy.
+    function self:_fallApproachClear(fromPosition, toPosition, config, supportParts)
+        local clear, detail = self:_segmentClear(fromPosition, toPosition, "WALK", supportParts)
+        if not clear then return false, detail end
+        local width, height = self.settings.bodyWidth, self.settings.bodyHeight
+        local offsets = {
+            Vector3.new(0, 0.15, 0),
+            Vector3.new(0, height * 0.25, 0),
+            Vector3.new(0, height * 0.65, 0),
+            Vector3.new(0, height * 0.95, 0),
+            Vector3.new(width * 0.42, height * 0.55, 0),
+            Vector3.new(-width * 0.42, height * 0.55, 0),
+            Vector3.new(0, height * 0.55, width * 0.42),
+            Vector3.new(0, height * 0.55, -width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, -width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, -width * 0.42),
+        }
+        local direction = toPosition - fromPosition
+        if direction.Magnitude > 0 then
+            for _, offset in ipairs(offsets) do
+                local obstruction, queryError = self:_raycastSolid(fromPosition + offset, direction, "FALL")
+                if queryError then return false, queryError end
+                if obstruction then
+                    return false, { reason = "RAYCAST_BLOCKED", part = obstruction.Instance }
+                end
+            end
+        end
+        return true
+    end
+
+    -- A FALL edge first walks to a verified ledge on the source-to-target line.
+    -- The last supported point is its takeoff; the gap witness is not a waypoint.
+    -- This bounded search does not discover sideways or out-and-back routes.
+    function self:_findFallExit(fromSurface, toSurface, config)
+        local function reject(reason, diagnostic, stage)
+            local metadata = {}
+            if type(diagnostic) == "table" then
+                for key, value in pairs(diagnostic) do metadata[key] = value end
+                metadata.detailReason = diagnostic.detailReason or diagnostic.reason
+            end
+            metadata.reason = reason
+            if stage then metadata.stage = stage end
+            return nil, metadata
+        end
+        local function plain(position)
+            return { x = position.X, y = position.Y, z = position.Z }
+        end
+        local function finitePoint(point)
+            return type(point) == "table" and isFinite(point.x)
+                and isFinite(point.y) and isFinite(point.z)
+        end
+        local function finiteVector(position)
+            return position ~= nil and isFinite(position.X)
+                and isFinite(position.Y) and isFinite(position.Z)
+        end
+        if config == nil then config = {} end
+        if type(config) ~= "table" then
+            return reject("FALL_CONFIG_INVALID", { field = "config" })
+        end
+        if not finitePoint(fromSurface) or not finitePoint(toSurface) then
+            return reject("FALL_POSITION_INVALID")
+        end
+        local defaults = {
+            maxFallDrop = 28, maxFallHorizontal = 12,
+            fallExitStep = 0.5, fallExitMaxSamples = 32,
+            fallExitRefinements = 6, maxSupportGap = 2, minNormalY = 0.70,
+        }
+        local values = {}
+        for key, default in pairs(defaults) do
+            local value = config[key]
+            if value == nil then value = default end
+            if not isFinite(value) then
+                return reject("FALL_CONFIG_INVALID", { field = key })
+            end
+            values[key] = value
+        end
+        for _, key in ipairs({ "maxFallDrop", "maxFallHorizontal", "fallExitStep" }) do
+            if values[key] <= 0 then
+                return reject("FALL_CONFIG_INVALID", { field = key })
+            end
+        end
+        -- Hard limits keep direct adapter calls bounded even with bad overrides.
+        if values.fallExitStep > 1 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitStep", maxValue = 1 })
+        end
+        if values.fallExitMaxSamples % 1 ~= 0 or values.fallExitMaxSamples < 1
+            or values.fallExitMaxSamples > 128 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitMaxSamples", maxValue = 128 })
+        end
+        if values.fallExitRefinements % 1 ~= 0 or values.fallExitRefinements < 0
+            or values.fallExitRefinements > 12 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitRefinements", maxValue = 12 })
+        end
+        if values.maxSupportGap < 0 then
+            return reject("FALL_CONFIG_INVALID", { field = "maxSupportGap" })
+        end
+        if values.minNormalY < -1 or values.minNormalY > 1 then
+            return reject("FALL_CONFIG_INVALID", { field = "minNormalY" })
+        end
+        local dx, dz = toSurface.x - fromSurface.x, toSurface.z - fromSurface.z
+        local dy = toSurface.y - fromSurface.y
+        local horizontal = math.sqrt(dx * dx + dz * dz)
+        if not isFinite(horizontal) or not isFinite(dy) then
+            return reject("FALL_POSITION_INVALID")
+        end
+        if dy >= 0 then return reject("FALL_NOT_DOWNWARD") end
+        if -dy > values.maxFallDrop then
+            return reject("FALL_DROP_EXCEEDED", { drop = -dy, maxFallDrop = values.maxFallDrop })
+        end
+        if horizontal > values.maxFallHorizontal then
+            return reject("FALL_DISTANCE_EXCEEDED", {
+                horizontalDistance = horizontal, maxFallHorizontal = values.maxFallHorizontal,
+            })
+        end
+        if horizontal <= 1e-4 then return reject("FALL_NO_EXIT_DIRECTION") end
+        local searchSamples = math.ceil(horizontal / values.fallExitStep)
+        if not isFinite(searchSamples) or searchSamples > values.fallExitMaxSamples then
+            return reject("FALL_EXIT_SEARCH_BUDGET_EXCEEDED", {
+                requiredSamples = searchSamples, maxSamples = values.fallExitMaxSamples,
+            })
+        end
+        if type(self._fallApproachClear) ~= "function" then
+            return reject("FALL_APPROACH_VALIDATOR_UNAVAILABLE")
+        end
+        local source = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local destination = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local probeOptions = { probeUp = 2, probeLength = 5 }
+        local sourceHit, sourceSupport = self:_probeSupport(source, config, probeOptions)
+        if not sourceHit then
+            return reject("FALL_SOURCE_SUPPORT_INVALID", sourceSupport, "source")
+        end
+        if not finiteVector(sourceHit.Position) then
+            return reject("FALL_POSITION_INVALID", nil, "sourceSupport")
+        end
+        local landingHit, landingSupport = self:_probeSupport(destination, config, probeOptions)
+        if not landingHit then
+            return reject("FALL_LANDING_INVALID", landingSupport, "landing")
+        end
+        if not finiteVector(landingHit.Position) then
+            return reject("FALL_POSITION_INVALID", nil, "landingSupport")
+        end
+        local approach = { plain(source) }
+        local approachDistance = 0
+        local lastPoint, lastPart = source, sourceHit.Instance
+        local lastSupport = sourceSupport
+        local supportProbes = 2
+        local function appendSupported(position, part, diagnostic)
+            if not finiteVector(position) then
+                return false, { reason = "FALL_POSITION_INVALID", stage = "approach" }
+            end
+            local distance = (position - lastPoint).Magnitude
+            if not isFinite(distance) then
+                return false, { reason = "FALL_POSITION_INVALID", stage = "approach" }
+            end
+            if distance > 1e-7 then
+                local supportParts = {}
+                if lastPart then supportParts[#supportParts + 1] = lastPart end
+                if part and part ~= lastPart then supportParts[#supportParts + 1] = part end
+                local clear, detail = self:_fallApproachClear(lastPoint, position, config, supportParts)
+                if clear ~= true then
+                    local _, metadata = reject("FALL_APPROACH_BLOCKED", detail, "approach")
+                    return false, metadata
+                end
+                approachDistance = approachDistance + distance
+                approach[#approach + 1] = plain(position)
+            end
+            lastPoint, lastPart, lastSupport = position, part, diagnostic
+            return true
+        end
+        -- A stale node-height correction is explicit and clearance-validated.
+        local settled, settleFailure = appendSupported(sourceHit.Position, sourceHit.Instance, sourceSupport)
+        if not settled then return nil, settleFailure end
+        local directionX, directionZ = dx / horizontal, dz / horizontal
+        local lastDistance = 0
+        local function expectedAt(distance)
+            return Vector3.new(source.X + directionX * distance, lastPoint.Y,
+                source.Z + directionZ * distance)
+        end
+        local function isGap(diagnostic)
+            if type(diagnostic) ~= "table" then return false end
+            if diagnostic.reason == "NO_HIT" then return true end
+            return diagnostic.reason == "HEIGHT_MISMATCH"
+                and isFinite(diagnostic.heightDifference)
+                and isFinite(diagnostic.maxHeightError)
+                and diagnostic.heightDifference < -diagnostic.maxHeightError
+        end
+        local function probe(position)
+            supportProbes = supportProbes + 1
+            return self:_probeSupport(position, config, probeOptions)
+        end
+        for sample = 1, searchSamples do
+            local distance = math.min(horizontal, sample * values.fallExitStep)
+            local hit, diagnostic = probe(expectedAt(distance))
+            if hit then
+                local appended, failure = appendSupported(hit.Position, hit.Instance, diagnostic)
+                if not appended then return nil, failure end
+                lastDistance = distance
+            elseif not isGap(diagnostic) then
+                return reject("FALL_APPROACH_SUPPORT_INVALID", diagnostic, "approach")
+            else
+                local lowDistance, highDistance = lastDistance, distance
+                for refinement = 1, values.fallExitRefinements do
+                    local middle = (lowDistance + highDistance) * 0.5
+                    local middleHit, middleDetail = probe(expectedAt(middle))
+                    if middleHit then
+                        local appended, failure = appendSupported(
+                            middleHit.Position, middleHit.Instance, middleDetail)
+                        if not appended then return nil, failure end
+                        lowDistance = middle
+                    elseif isGap(middleDetail) then
+                        highDistance = middle
+                    else
+                        return reject("FALL_EXIT_SUPPORT_INVALID", middleDetail, "exitRefinement")
+                    end
+                end
+                -- Refinement can change supported height. Reconfirm the upper
+                -- bracket relative to the final takeoff rather than a stale Y.
+                local exitProbe = expectedAt(highDistance)
+                local exitHit, exitDetail = probe(exitProbe)
+                if exitHit then
+                    return reject("FALL_EXIT_UNCONFIRMED", exitDetail, "exitConfirmation")
+                end
+                if not isGap(exitDetail) then
+                    return reject("FALL_EXIT_SUPPORT_INVALID", exitDetail, "exitConfirmation")
+                end
+                return {
+                    source = plain(source), destination = plain(destination),
+                    takeoff = plain(lastPoint), landing = plain(landingHit.Position),
+                    sourcePart = sourceHit.Instance, takeoffPart = lastPart,
+                    landingPart = landingHit.Instance,
+                    sourceSupport = sourceSupport, takeoffSupport = lastSupport,
+                    landingSupport = landingSupport,
+                    approach = approach, approachDistance = approachDistance,
+                    exitProbe = plain(exitProbe), exitSupport = exitDetail,
+                    ledgeBracketWidth = highDistance - lowDistance,
+                    exitSearchSamples = sample, exitRefinements = values.fallExitRefinements,
+                    supportProbes = supportProbes,
+                }
+            end
+        end
+        return reject("FALL_NO_LEDGE", {
+            horizontalDistance = horizontal, exitSearchSamples = searchSamples,
+            supportProbes = supportProbes,
+        })
+    end
+
+    function self:canTraverse(fromSurface, toSurface, transitionKind, config)
+        if not fromSurface or not toSurface then return false end
+        if fromSurface.flowerTop == true or toSurface.flowerTop == true then return false end
+        if fromSurface.instanceName == "FlowerTop" or toSurface.instanceName == "FlowerTop" then
+            return false
+        end
+
+        local fromPosition = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local toPosition = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local horizontalDistance = Vector3.new(
+            toPosition.X - fromPosition.X, 0, toPosition.Z - fromPosition.Z
+        ).Magnitude
+        local verticalDelta = toPosition.Y - fromPosition.Y
+
+        if transitionKind == "WALK" or transitionKind == "SLOPE" then
+            local limit = transitionKind == "SLOPE"
+                and (config.maxWalkSlopeRise or 10) or (config.maxWalkStep or 3.5)
+            if math.abs(verticalDelta) > limit then
+                return false, { reason = "WALK_STEP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
+            local supportParts = {}
+            local fromPart = fromSurface.metadata and fromSurface.metadata.part
+            local toPart = toSurface.metadata and toSurface.metadata.part
+            if fromPart then supportParts[#supportParts + 1] = fromPart end
+            if toPart and toPart ~= fromPart then supportParts[#supportParts + 1] = toPart end
+            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, transitionKind, supportParts)
+            if not clear then
+                return false, {
+                    reason = clearDiagnostic and clearDiagnostic.reason or "SEGMENT_BLOCKED",
+                    partName = clearDiagnostic and clearDiagnostic.part and clearDiagnostic.part.Name or nil,
+                    partClass = clearDiagnostic and clearDiagnostic.part and clearDiagnostic.part.ClassName or nil,
+                    horizontalDistance = horizontalDistance,
+                }
+            end
+            -- Verify endpoints before looking for a traversable gap. A failed
+            -- endpoint must not be hidden by the first missing interior sample.
+            local checks = math.max(2, math.ceil(horizontalDistance /
+                math.max(0.5, config.groundContinuityStep or 1.5)))
+            local probeOptions = { probeUp = 1.5, probeLength = 4.5 }
+            local startGround, startDetail = self:_probeSupport(fromPosition, config, probeOptions)
+            if not startGround then
+                return false, supportFailure("WALK_SUPPORT_INVALID", startDetail, 0, checks)
+            end
+            local endGround, endDetail = self:_probeSupport(toPosition, config, probeOptions)
+            if not endGround then
+                return false, supportFailure("WALK_SUPPORT_INVALID", endDetail, checks, checks)
+            end
+            local firstGap = nil
+            for i = 1, checks - 1 do
+                local expected = fromPosition:Lerp(toPosition, i / checks)
+                local ground, detail = self:_probeSupport(expected, config, probeOptions)
+                if not ground then
+                    local genuineGap = detail.reason == "NO_HIT"
+                        or (detail.reason == "HEIGHT_MISMATCH"
+                            and detail.heightDifference < -detail.maxHeightError)
+                    local metadata = supportFailure(
+                        genuineGap and "UNSUPPORTED_GAP" or "WALK_SUPPORT_INVALID", detail, i, checks)
+                    if not genuineGap then return false, metadata end
+                    if not firstGap then firstGap = metadata end
+                end
+            end
+            if firstGap then return false, firstGap end
+            return true, {
+                horizontalDistance = horizontalDistance,
+                landingPart = endGround.Instance,
+                support = { start = startDetail, destination = endDetail, samples = checks },
+            }
+        elseif transitionKind == "JUMP" then
+            local profile, profileError = JumpModel.profile(self.characterCapabilities, config)
+            if not profile then return false, profileError end
+            local trajectory, trajectoryError = JumpModel.plan(fromSurface, toSurface, profile, config)
+            if not trajectory then return false, trajectoryError end
+            local takeoff, takeoffDetail = self:_probeSupport(fromPosition, config, {
+                probeUp = 2, probeLength = 5,
+            })
+            if not takeoff then
+                return false, supportFailure("JUMP_TAKEOFF_INVALID", takeoffDetail)
+            end
+            local landing, landingDetail = self:_probeSupport(toPosition, config, {
+                probeUp = 2, probeLength = 5,
+            })
+            if not landing then
+                return false, supportFailure("JUMP_LANDING_INVALID", landingDetail)
+            end
+            local supportParts = { takeoff.Instance }
+            if landing.Instance ~= takeoff.Instance then supportParts[#supportParts + 1] = landing.Instance end
+            local clear, detail = self:_segmentClear(fromPosition, toPosition, "JUMP",
+                supportParts, trajectory, config)
+            if not clear then
+                local metadata = {}
+                for key, value in pairs(type(detail) == "table" and detail or {}) do metadata[key] = value end
+                metadata.reason = metadata.reason or "JUMP_SEGMENT_BLOCKED"
+                metadata.partName = detail and detail.part and detail.part.Name or metadata.partName
+                metadata.partClass = detail and detail.part and detail.part.ClassName or metadata.partClass
+                metadata.horizontalDistance, metadata.rise = horizontalDistance, verticalDelta
+                metadata.trajectory = trajectory
+                return false, metadata
+            end
+            return true, {
+                horizontalDistance = horizontalDistance, rise = verticalDelta,
+                takeoffPart = takeoff.Instance, takeoff = takeoffDetail,
+                landingPart = landing.Instance, landing = landingDetail,
+                trajectory = trajectory, executionValidated = false,
+            }
+        elseif transitionKind == "FALL" then
+            local profile, profileError = FallModel.profile(self.characterCapabilities, config)
+            if not profile then return false, profileError end
+            local connector, connectorError = self:_findFallExit(fromSurface, toSurface, config)
+            if not connector then
+                if connectorError and connectorError.part then
+                    connectorError.partName = connectorError.part.Name
+                    connectorError.partClass = connectorError.part.ClassName
+                end
+                return false, connectorError
+            end
+            if connector.approachDistance > 1e-7 and profile.walkSpeed <= 0 then
+                return false, { reason = "FALL_APPROACH_UNREACHABLE", connector = connector,
+                    detailReason = "WALK_SPEED_ZERO", approachDistance = connector.approachDistance }
+            end
+            local trajectory, trajectoryError = FallModel.plan(
+                connector.takeoff, connector.landing, profile, config)
+            if not trajectory then
+                if trajectoryError then trajectoryError.connector = connector end
+                return false, trajectoryError
+            end
+            local supportParts = { connector.takeoffPart }
+            if connector.landingPart ~= connector.takeoffPart then
+                supportParts[#supportParts + 1] = connector.landingPart
+            end
+            local takeoffPosition = Vector3.new(connector.takeoff.x, connector.takeoff.y, connector.takeoff.z)
+            local landingPosition = Vector3.new(connector.landing.x, connector.landing.y, connector.landing.z)
+            local clear, detail = self:_segmentClear(takeoffPosition, landingPosition, "FALL",
+                supportParts, trajectory, config)
+            if not clear then
+                local metadata = {}
+                for key, value in pairs(type(detail) == "table" and detail or {}) do metadata[key] = value end
+                metadata.reason = metadata.reason or "FALL_SEGMENT_BLOCKED"
+                metadata.partName = detail and detail.part and detail.part.Name or metadata.partName
+                metadata.partClass = detail and detail.part and detail.part.ClassName or metadata.partClass
+                metadata.horizontalDistance, metadata.rise = horizontalDistance, verticalDelta
+                metadata.connector, metadata.trajectory = connector, trajectory
+                return false, metadata
+            end
+            return true, {
+                horizontalDistance = horizontalDistance, rise = verticalDelta, drop = trajectory.drop,
+                landingPart = connector.landingPart, landing = connector.landingSupport,
+                connector = connector, trajectory = trajectory, executionValidated = false,
+            }
+        elseif transitionKind == "CLIMB" then
+            return self:hasClimbableLink(fromSurface, toSurface, config)
+        end
+        return false
+    end
+
+    -- Conservative geometry for an upright climb plus short contact handoffs.
+    -- Acceptance is a graph-model result; physical execution is validated later.
+    function self:hasClimbableLink(fromSurface, toSurface, config)
+        config = config or {}
+        local diagnostics = self.climbDiagnostics
+        if type(diagnostics) ~= "table" then
+            diagnostics = { checks = 0, candidates = 0, accepted = 0,
+                failuresByReason = {}, examples = {}, exampleCounts = {} }
+            self.climbDiagnostics = diagnostics
+        end
+        diagnostics.failuresByReason = diagnostics.failuresByReason or {}
+        diagnostics.examples = diagnostics.examples or {}
+        diagnostics.exampleCounts = diagnostics.exampleCounts or {}
+        diagnostics.checks = (diagnostics.checks or 0) + 1
+
+        local function pointData(point)
+            return { x = point.X, y = point.Y, z = point.Z }
+        end
+        local function finish(accepted, metadata)
+            metadata = metadata or {}
+            if accepted then
+                diagnostics.accepted = (diagnostics.accepted or 0) + 1
+            else
+                local reason = metadata.reason or "CLIMB_REJECTED"
+                metadata.reason = reason
+                diagnostics.failuresByReason[reason] =
+                    (diagnostics.failuresByReason[reason] or 0) + 1
+            end
+            local key = accepted and "ACCEPTED" or metadata.reason
+            local exampleCount = diagnostics.exampleCounts[key] or 0
+            if exampleCount < 2 and #diagnostics.examples < 12 then
+                diagnostics.exampleCounts[key] = exampleCount + 1
+                diagnostics.examples[#diagnostics.examples + 1] = {
+                    accepted = accepted, reason = metadata.reason,
+                    detailReason = metadata.detailReason, stage = metadata.stage,
+                    partName = metadata.partName, contactFace = metadata.contactFace,
+                    from = fromSurface and { x = fromSurface.x, y = fromSurface.y, z = fromSurface.z },
+                    to = toSurface and { x = toSurface.x, y = toSurface.y, z = toSurface.z },
+                }
+            end
+            return accepted, metadata
+        end
+        local function failure(reason, metadata)
+            metadata = metadata or {}
+            metadata.reason = reason
+            return false, metadata
+        end
+        local function validSurface(surface)
+            return type(surface) == "table" and isFinite(surface.x)
+                and isFinite(surface.y) and isFinite(surface.z)
+        end
+        if not validSurface(fromSurface) or not validSurface(toSurface) then
+            return finish(false, { reason = "CLIMB_INVALID_ENDPOINT" })
+        end
+        local a = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local b = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local verticalDistance = math.abs(b.Y - a.Y)
+        local endpointDistance = Vector3.new(b.X - a.X, 0, b.Z - a.Z).Magnitude
+        local verticalLimit = config.maxClimbVerticalDifference
+        local horizontalLimit = config.maxNeighborHorizontal
+        if verticalLimit == nil then verticalLimit = 64 end
+        if horizontalLimit == nil then horizontalLimit = 12 end
+        local clearanceStep = self.settings.clearanceStep
+        if not isFinite(verticalLimit) or verticalLimit <= 0
+            or not isFinite(horizontalLimit) or horizontalLimit <= 0
+            or not isFinite(clearanceStep) or clearanceStep <= 0 then
+            return finish(false, { reason = "CLIMB_INVALID_LIMITS" })
+        end
+        if not isFinite(verticalDistance) or verticalDistance > verticalLimit then
+            return finish(false, { reason = "CLIMB_VERTICAL_RANGE_EXCEEDED",
+                verticalDistance = verticalDistance, verticalLimit = verticalLimit })
+        end
+        if not isFinite(endpointDistance) or endpointDistance > horizontalLimit then
+            return finish(false, { reason = "CLIMB_DISTANCE_EXCEEDED",
+                horizontalDistance = endpointDistance, horizontalLimit = horizontalLimit })
+        end
+        if verticalDistance < 0.01 then
+            return finish(false, { reason = "CLIMB_NO_VERTICAL_CHANGE" })
+        end
+        local clearanceSampleBudget = 128
+        local verticalSamples = math.max(1, math.ceil(verticalDistance / clearanceStep)) + 1
+        if not isFinite(verticalSamples) or verticalSamples > clearanceSampleBudget then
+            return finish(false, { reason = "CLIMB_QUERY_BUDGET_EXCEEDED",
+                stage = "PREFLIGHT", requiredSamples = verticalSamples,
+                sampleBudget = clearanceSampleBudget })
+        end
+        local function positive(value, fallback)
+            return isFinite(value) and value > 0 and value or fallback
+        end
+        local width = positive(self.settings.bodyWidth, 3.5)
+        local height = positive(self.settings.bodyHeight, 5.5)
+        local bodyHalf = width * 0.5
+        local handoffBound = bodyHalf + 0.15
+        local approachLimit = math.min(8,
+            positive(self.settings.climbMaxApproachDistance, 8),
+            positive(config.cellSize, 8))
+        local tiltDegrees = self.settings.climbMaxTiltDegrees
+        if not isFinite(tiltDegrees) then tiltDegrees = 10 end
+        tiltDegrees = math.max(0, math.min(15, tiltDegrees))
+        local uprightMinimum = math.cos(math.rad(tiltDegrees))
+        local endpointSlack = positive(self.settings.climbEndpointSlack, 1)
+        local contactPadding = positive(self.settings.climbContactPadding, 0.05)
+        local candidateLimit = math.max(1, math.min(24,
+            math.floor(positive(self.settings.maxClimbCandidates, 12))))
+
+        -- Include approach distances around both endpoint positions.
+        local center = (a + b) * 0.5 + Vector3.new(0, height * 0.5, 0)
+        local size = Vector3.new(
+            math.abs(b.X - a.X) + 2 * (approachLimit + bodyHalf),
+            math.abs(b.Y - a.Y) + height + 2 * endpointSlack,
+            math.abs(b.Z - a.Z) + 2 * (approachLimit + bodyHalf))
+        local params = makeOverlapParams(self:_exclusions())
+        params.MaxParts = 0
+        local parts = self.workspace:GetPartBoundsInBox(CFrame.new(center), size, params)
+        local candidates = {}
+        for _, part in ipairs(parts) do
+            if isFlowerTop(part) then
+                self:_addFlowerTop(part)
+            else
+                local recognized, signal = isClimbable(part)
+                if recognized then
+                    diagnostics.candidates = (diagnostics.candidates or 0) + 1
+                    local distance = math.huge
+                    pcall(function() distance = (part.Position - center).Magnitude end)
+                    candidates[#candidates + 1] = { part = part, signal = signal, distance = distance }
+                end
+            end
+        end
+        if #candidates == 0 then
+            return finish(false, { reason = "NO_CLIMBABLE" })
+        end
+        table.sort(candidates, function(left, right) return left.distance < right.distance end)
+
+        local function supportFailure(reason, detail, stage)
+            local metadata = {}
+            for key, value in pairs(detail or {}) do metadata[key] = value end
+            metadata.detailReason = detail and detail.reason
+            metadata.reason = reason
+            metadata.stage = stage
+            return metadata
+        end
+        local startGround, startDetail = self:_probeSupport(a, config, { probeUp = 2, probeLength = 5 })
+        if not startGround then
+            return finish(false, supportFailure("CLIMB_ENTRY_SUPPORT_INVALID", startDetail, "ENTRY"))
+        end
+        local endGround, endDetail = self:_probeSupport(b, config, { probeUp = 2, probeLength = 5 })
+        if not endGround then
+            return finish(false, supportFailure("CLIMB_EXIT_SUPPORT_INVALID", endDetail, "EXIT"))
+        end
+
+        local function horizontalDistance(left, right)
+            return Vector3.new(left.X - right.X, 0, left.Z - right.Z).Magnitude
+        end
+        local function approachSupport(start, destination, contact, stage)
+            local length = horizontalDistance(start, destination)
+            local step = math.max(0.5, positive(config.groundContinuityStep, 1.5))
+            local samples = math.max(1, math.ceil(length / step))
+            local greatestHandoff = 0
+            local function inspectSupport(expected)
+                local ground, detail = self:_probeSupport(expected, config, { probeUp = 2, probeLength = 5 })
+                if not ground then
+                    local gap = detail.reason == "NO_HIT"
+                        or (detail.reason == "HEIGHT_MISMATCH"
+                            and detail.heightDifference < -detail.maxHeightError)
+                    local contactDistance = horizontalDistance(expected, contact)
+                    if not gap or contactDistance > handoffBound + 0.000001 then
+                        local metadata = supportFailure("CLIMB_" .. stage .. "_SUPPORT_INVALID", detail, stage)
+                        metadata.contactDistance = contactDistance
+                        metadata.handoffBound = handoffBound
+                        return false, metadata
+                    end
+                    greatestHandoff = math.max(greatestHandoff, contactDistance)
+                end
+                return true
+            end
+            for index = 0, samples do
+                local supported, metadata = inspectSupport(start:Lerp(destination, index / samples))
+                if not supported then return false, metadata end
+            end
+            -- A regular sample interval must not accidentally extend the allowed
+            -- handoff. Probe immediately beyond its boundary as well.
+            if length > handoffBound + 0.0001 then
+                local standingEnd = horizontalDistance(start, contact) > 0.0001 and start or destination
+                local boundary = contact:Lerp(standingEnd, (handoffBound + 0.0001) / length)
+                local supported, metadata = inspectSupport(boundary)
+                if not supported then return false, metadata end
+            end
+            return true, { greatestHandoff = greatestHandoff }
+        end
+        local function clearSegment(start, destination, part, stage)
+            local delta = destination - start
+            local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
+            local samples = math.max(1,
+                math.ceil(math.max(horizontal, math.abs(delta.Y)) / clearanceStep)) + 1
+            if not isFinite(samples) or samples > clearanceSampleBudget then
+                return false, { reason = "CLIMB_QUERY_BUDGET_EXCEEDED", stage = stage,
+                    requiredSamples = samples, sampleBudget = clearanceSampleBudget }
+            end
+            -- Keep source/landing platforms and every unrelated obstruction in
+            -- the query. Only this climbable is ignored for body contact.
+            local clear, detail = self:_segmentClear(start, destination, "CLIMB", { part })
+            if clear then return true end
+            local metadata = {
+                reason = "CLIMB_" .. stage .. "_BLOCKED",
+                detailReason = detail and detail.reason or "SEGMENT_BLOCKED",
+                stage = stage, obstruction = detail and detail.part,
+                obstructionName = detail and detail.part and detail.part.Name or nil,
+            }
+            return false, metadata
+        end
+
+        local function checkCandidate(candidate)
+            local part = candidate.part
+            local named = { partName = part.Name, partClass = part.ClassName,
+                climbablePart = part, climbableSignal = candidate.signal }
+            pcall(function() named.partPath = part:GetFullName() end)
+            if findHumanoidModel(part) then return failure("CLIMB_HUMANOID_OWNED", named) end
+            if not part.CanCollide then return failure("CLIMB_NOT_COLLIDABLE", named) end
+            local geometryOk, geometry = pcall(function()
+                local cf, dimensions = part.CFrame, part.Size
+                local right, up, back = cf.RightVector, cf.UpVector, -cf.LookVector
+                local function finiteVector(v)
+                    return v and isFinite(v.X) and isFinite(v.Y) and isFinite(v.Z)
+                end
+                if not finiteVector(cf.Position) or not finiteVector(dimensions)
+                    or not finiteVector(right) or not finiteVector(up) or not finiteVector(back)
+                    or dimensions.X <= 0 or dimensions.Y <= 0 or dimensions.Z <= 0 then return nil end
+                return { center = cf.Position, right = right, up = up, back = back,
+                    halfX = dimensions.X * 0.5, halfY = dimensions.Y * 0.5, halfZ = dimensions.Z * 0.5,
+                    worldHalfY = (math.abs(right.Y) * dimensions.X
+                        + math.abs(up.Y) * dimensions.Y + math.abs(back.Y) * dimensions.Z) * 0.5 }
+            end)
+            if not geometryOk or not geometry then return failure("CLIMB_UNKNOWN_GEOMETRY", named) end
+            if math.abs(geometry.up.Y) < uprightMinimum then
+                named.upY = geometry.up.Y
+                return failure("CLIMB_UNSUPPORTED_ORIENTATION", named)
+            end
+            local lowContact = math.min(a.Y, b.Y) + height * 0.5
+            local highContact = math.max(a.Y, b.Y) + height * 0.5
+            local bottom, top = geometry.center.Y - geometry.worldHalfY, geometry.center.Y + geometry.worldHalfY
+            if bottom > lowContact + endpointSlack or top < highContact - endpointSlack then
+                named.bottomY, named.topY = bottom, top
+                return failure("CLIMB_VERTICAL_COVERAGE", named)
+            end
+            local faces = {
+                { name = "+X", offset = geometry.right * (geometry.halfX + bodyHalf + contactPadding) },
+                { name = "-X", offset = geometry.right * -(geometry.halfX + bodyHalf + contactPadding) },
+                { name = "+Z", offset = geometry.back * (geometry.halfZ + bodyHalf + contactPadding) },
+                { name = "-Z", offset = geometry.back * -(geometry.halfZ + bodyHalf + contactPadding) },
+            }
+            for _, face in ipairs(faces) do
+                face.base = geometry.center + face.offset
+                local entryLocal = (a.Y - face.base.Y) / geometry.up.Y
+                local exitLocal = (b.Y - face.base.Y) / geometry.up.Y
+                face.entry = face.base + geometry.up * entryLocal
+                face.exit = face.base + geometry.up * exitLocal
+                face.entryDistance = horizontalDistance(a, face.entry)
+                face.exitDistance = horizontalDistance(face.exit, b)
+                face.distance = face.entryDistance + face.exitDistance
+                local lowLocal = (lowContact - face.base.Y) / geometry.up.Y
+                local highLocal = (highContact - face.base.Y) / geometry.up.Y
+                face.covered = math.max(math.abs(lowLocal), math.abs(highLocal))
+                    <= geometry.halfY + endpointSlack
+            end
+            table.sort(faces, function(left, right) return left.distance < right.distance end)
+            local firstFailure
+            for _, face in ipairs(faces) do
+                local metadata
+                if not face.covered then
+                    metadata = { reason = "CLIMB_VERTICAL_COVERAGE", stage = "CORRIDOR" }
+                elseif face.entryDistance > approachLimit then
+                    metadata = { reason = "CLIMB_ENTRY_TOO_FAR", stage = "ENTRY", distance = face.entryDistance }
+                elseif face.exitDistance > approachLimit then
+                    metadata = { reason = "CLIMB_EXIT_TOO_FAR", stage = "EXIT", distance = face.exitDistance }
+                else
+                    local entryOk, entrySupport = approachSupport(a, face.entry, face.entry, "ENTRY")
+                    if not entryOk then metadata = entrySupport end
+                    local exitOk, exitSupport
+                    if not metadata then
+                        exitOk, exitSupport = approachSupport(face.exit, b, face.exit, "EXIT")
+                        if not exitOk then metadata = exitSupport end
+                    end
+                    if not metadata then
+                        local ok, detail = clearSegment(a, face.entry, part, "APPROACH")
+                        if not ok then metadata = detail end
+                    end
+                    if not metadata then
+                        local ok, detail = clearSegment(face.entry, face.exit, part, "CORRIDOR")
+                        if not ok then metadata = detail end
+                    end
+                    if not metadata then
+                        local ok, detail = clearSegment(face.exit, b, part, "EXIT")
+                        if not ok then metadata = detail end
+                    end
+                    if not metadata then
+                        named.model = "upright-climb-transfer"
+                        named.executionValidated = false
+                        named.contactFace = face.name
+                        named.entry, named.exit = pointData(face.entry), pointData(face.exit)
+                        named.waypoints = { pointData(a), named.entry, named.exit, pointData(b) }
+                        named.handoffBound = handoffBound
+                        named.entryHandoff = entrySupport.greatestHandoff
+                        named.exitHandoff = exitSupport.greatestHandoff
+                        named.approachLimit = approachLimit
+                        named.bottomY, named.topY = bottom, top
+                        named.entrySupport, named.exitSupport = startDetail, endDetail
+                        return true, named
+                    end
+                end
+                for key, value in pairs(named) do metadata[key] = value end
+                metadata.contactFace = face.name
+                if not firstFailure then firstFailure = metadata end
+            end
+            return false, firstFailure or { reason = "CLIMB_NO_VALID_FACE", partName = part.Name }
+        end
+
+        local firstFailure
+        for index = 1, math.min(#candidates, candidateLimit) do
+            local accepted, metadata = checkCandidate(candidates[index])
+            if accepted then return finish(true, metadata) end
+            if not firstFailure then firstFailure = metadata end
+        end
+        if not firstFailure then firstFailure = { reason = "CLIMB_NO_VALID_LINK" } end
+        if #candidates > candidateLimit then firstFailure.candidateLimitReached = true end
+        return finish(false, firstFailure)
+    end
+
+    local function safeProperty(instance, propertyName)
+        local ok, value = pcall(function() return instance[propertyName] end)
+        if ok then return value end
+        return nil
+    end
+
+    local function describeHierarchy(instance)
+        local names = {}
+        local current = instance
+        local depth = 0
+        while current and current ~= game and depth < 5 do
+            names[#names + 1] = tostring(current.Name) .. "[" .. tostring(current.ClassName) .. "]"
+            current = current.Parent
+            depth = depth + 1
+        end
+        local result = {}
+        local i
+        for i = #names, 1, -1 do result[#result + 1] = names[i] end
+        return table.concat(result, "/")
+    end
+
+    function self:getClimbableDiagnostics(centerPosition, radius)
+        local center = centerPosition or Vector3.new(0, 0, 0)
+        local half = math.max(8, tonumber(radius) or 32)
+        local params = makeOverlapParams(self:_exclusions())
+        params.MaxParts = 0
+        pcall(function() params.RespectCanCollide = false end)
+        local ok, parts = pcall(function()
+            return self.workspace:GetPartBoundsInBox(
+                CFrame.new(center), Vector3.new(half * 2, half * 2, half * 2), params
+            )
+        end)
+        local result = {
+            scanOk = ok,
+            scannedParts = 0,
+            climbableCount = 0,
+            trussParts = 0,
+            ladderSurfaces = 0,
+            climbableAttributes = 0,
+            ladderNamedParts = 0,
+            structuralCandidateCount = 0,
+            examples = {},
+            structuralCandidates = {},
+            error = ok and nil or tostring(parts),
+        }
+        if not ok or type(parts) ~= "table" then return result end
+
+        local candidates = {}
+        local i, part, climbable, reason, lowerName
+        for i = 1, #parts do
+            part = parts[i]
+            if isBasePart(part) and not isFlowerTop(part) and not findHumanoidModel(part) then
+                result.scannedParts = result.scannedParts + 1
+                climbable, reason = isClimbable(part)
+                lowerName = string.lower(tostring(part.Name))
+                if climbable then
+                    result.climbableCount = result.climbableCount + 1
+                    if reason == "TrussPart" then
+                        result.trussParts = result.trussParts + 1
+                    elseif reason == "LadderSurface" then
+                        result.ladderSurfaces = result.ladderSurfaces + 1
+                    elseif reason == "ClimbableAttribute" then
+                        result.climbableAttributes = result.climbableAttributes + 1
+                    end
+                elseif string.find(lowerName, "ladder", 1, true)
+                    or string.find(lowerName, "climb", 1, true) then
+                    result.ladderNamedParts = result.ladderNamedParts + 1
+                end
+
+                local size = safeProperty(part, "Size")
+                local cf = safeProperty(part, "CFrame")
+                local material = safeProperty(part, "Material")
+                local canCollide = safeProperty(part, "CanCollide")
+                local canQuery = safeProperty(part, "CanQuery")
+                local transparency = safeProperty(part, "Transparency")
+                local dims = nil
+                local minDim, maxDim, midDim, verticalAxisDot = 0, 0, 0, 0
+                if size then
+                    dims = { size.X, size.Y, size.Z }
+                    table.sort(dims)
+                    minDim, midDim, maxDim = dims[1], dims[2], dims[3]
+                    if cf then
+                        local axes = { cf.RightVector, cf.UpVector, cf.LookVector }
+                        local j
+                        for j = 1, #axes do
+                            local dot = math.abs(axes[j]:Dot(Vector3.new(0, 1, 0)))
+                            if dot > verticalAxisDot then verticalAxisDot = dot end
+                        end
+                    end
+                end
+                local slenderness = (maxDim > 0) and (minDim / maxDim) or 1
+                local score = 0
+                if maxDim >= 4 then score = score + math.min(maxDim, 40) end
+                if slenderness <= 0.25 then score = score + 18
+                elseif slenderness <= 0.40 then score = score + 9 end
+                if verticalAxisDot >= 0.85 then score = score + 12
+                elseif verticalAxisDot >= 0.65 then score = score + 6 end
+                if maxDim >= 6 and midDim <= 4 then score = score + 8 end
+                if climbable then score = score + 100 end
+
+                local entry = {
+                    score = score,
+                    name = tostring(part.Name),
+                    className = tostring(part.ClassName),
+                    hierarchy = describeHierarchy(part),
+                    size = size and (string.format("%.2f,%.2f,%.2f", size.X, size.Y, size.Z)) or "unknown",
+                    minDimension = minDim,
+                    maxDimension = maxDim,
+                    verticalAxisDot = verticalAxisDot,
+                    material = material and tostring(material) or "unknown",
+                    canCollide = canCollide,
+                    canQuery = canQuery,
+                    transparency = transparency,
+                    climbable = climbable and true or false,
+                    climbReason = reason,
+                }
+                if score >= 18 then candidates[#candidates + 1] = entry end
+
+                if (#result.examples < 16) and (climbable
+                    or string.find(lowerName, "ladder", 1, true)
+                    or string.find(lowerName, "climb", 1, true)) then
+                    result.examples[#result.examples + 1] = entry.hierarchy
+                        .. " size=" .. entry.size
+                        .. (climbable and "=" .. tostring(reason) or "=NAME_ONLY")
+                end
+            end
+        end
+
+        table.sort(candidates, function(a, b)
+            if a.score == b.score then return a.maxDimension > b.maxDimension end
+            return a.score > b.score
+        end)
+        result.structuralCandidateCount = #candidates
+        for i = 1, math.min(#candidates, 20) do
+            local c = candidates[i]
+            result.structuralCandidates[#result.structuralCandidates + 1] =
+                c.hierarchy .. " size=" .. c.size
+                .. " material=" .. c.material
+                .. " collide=" .. tostring(c.canCollide)
+                .. " query=" .. tostring(c.canQuery)
+                .. " verticalAxis=" .. string.format("%.2f", c.verticalAxisDot)
+                .. " slenderness=" .. string.format("%.2f", (c.maxDimension > 0 and c.minDimension / c.maxDimension or 1))
+                .. " score=" .. tostring(c.score)
+        end
+        return result
+    end
+
+    function self:getDiagnostics(centerPosition, radius)
+        local live = 0
+        local i, part
+        for i = 1, #self.flowerTopParts do
+            part = self.flowerTopParts[i]
+            if part and part.Parent then live = live + 1 end
+        end
+        return {
+            adapterVersion = Adapter.VERSION,
+            flowerTopTracked = live,
+            characterAttached = self.character ~= nil,
+            nearbyClimbables = self:getClimbableDiagnostics(centerPosition, radius),
+            settings = self.settings,
+        }
+    end
+
+    function self:destroy()
+        if self.closed then return end
+        self.closed = true
+        local i, connection
+        for i = 1, #self.connections do
+            connection = self.connections[i]
+            pcall(function() connection:Disconnect() end)
+        end
+        self.connections = {}
+    end
+
+    local descendants = workspaceRef:GetDescendants()
+    local i, instance
+    for i = 1, #descendants do
+        instance = descendants[i]
+        self:_addFlowerTop(instance)
+    end
+
+    local addedConnection = workspaceRef.DescendantAdded:Connect(function(instanceAdded)
+        self:_addFlowerTop(instanceAdded)
+    end)
+    self.connections[#self.connections + 1] = addedConnection
+
+    return self
+end
+
+AdapterModule = Adapter
+end
+
+-- Controlled CLIMB diagnostic cases for the unchanged v2.5 graph/adapter.
+-- The host supplies an owned WorldModel under a ViewportFrame. Every part lives
+-- in one child Folder; this fragment never uses Workspace or moves a character.
+-- Native WorldModel queries are performed by the real adapter supplied to run.
+local ClimbDiagnosticCases = {}
+
+local CASE_DEFINITIONS = {
+    { id = "UPRIGHT_UP", name = "Upright truss ascent",
+        expected = { accepted = true, signal = "TrussPart", face = "+X" } },
+    { id = "UPRIGHT_DOWN", name = "Upright truss descent",
+        expected = { accepted = true, signal = "TrussPart", face = "+X" } },
+    { id = "CORRIDOR_BLOCKED", name = "Solid slab across the climb corridor",
+        expected = { accepted = false, reason = "CLIMB_CORRIDOR_BLOCKED", obstruction = "BlockingCeiling" } },
+    { id = "MISSING_ENTRY", name = "Missing entry support",
+        expected = { accepted = false, reason = "CLIMB_ENTRY_SUPPORT_INVALID", detailReason = "NO_HIT" } },
+    { id = "MISSING_EXIT", name = "Missing exit support",
+        expected = { accepted = false, reason = "CLIMB_EXIT_SUPPORT_INVALID", detailReason = "NO_HIT" } },
+    { id = "NAMED_WALL", name = "Ordinary Part named Ladder",
+        expected = { accepted = false, reason = "NO_CLIMBABLE" } },
+    { id = "SIDEWAYS_TRUSS", name = "Sideways truss",
+        expected = { accepted = false, reason = "CLIMB_UNSUPPORTED_ORIENTATION" } },
+    { id = "GRAPH_CONTRACT", name = "Two-level graph preserves both climb routes",
+        expected = { accepted = true, signal = "TrussPart", face = "+X", nodes = 2, edges = 2 } },
+}
+
+local function caseCopy(value)
+    local result = {}
+    for key, item in pairs(value or {}) do result[key] = item end
+    return result
+end
+
+local function caseDefinition(id)
+    for _, definition in ipairs(CASE_DEFINITIONS) do
+        if definition.id == id then return definition end
+    end
+    error("Unknown controlled CLIMB case: " .. tostring(id))
+end
+
+function ClimbDiagnosticCases.list()
+    local result = {}
+    for _, definition in ipairs(CASE_DEFINITIONS) do
+        result[#result + 1] = {
+            id = definition.id, name = definition.name,
+            expected = caseCopy(definition.expected),
+        }
+    end
+    return result
+end
+
+function ClimbDiagnosticCases.create(id, ownedWorldModel, origin)
+    local definition = caseDefinition(id)
+    assert(ownedWorldModel and ownedWorldModel:IsA("WorldModel"),
+        "Controlled CLIMB cases require the host's owned WorldModel")
+    origin = origin or Vector3.new(0, 0, 0)
+    local folder = Instance.new("Folder")
+    folder.Name = "ClimbCase_" .. id
+    folder.Parent = ownedWorldModel
+    local context = {
+        id = id, name = definition.name, folder = folder, origin = origin,
+        expected = caseCopy(definition.expected), parts = {},
+        config = { cellSize = 8 },
+        geometrySummary = "floor top=0; truss center=(0,12,0), size=(2,26,2); "
+            .. "upper top=20, nearest edge x=4.65; endpoints=(6,0,0)/(6,20,0)",
+    }
+    function context:cleanup()
+        if self.cleaned then return end
+        self.folder:Destroy()
+        self.cleaned = true
+    end
+    local function part(class, key, name, localPosition, size, rotation)
+        local object = Instance.new(class)
+        -- Own the new object before any fallible geometry/property writes.
+        -- WorldModel children cannot alter the actual map or avatar physics.
+        object.Parent = folder
+        context.parts[key] = object
+        object.Name = name
+        object.Anchored = true
+        object.CanCollide = true
+        object.CanTouch = false
+        object.CanQuery = true
+        object.Size = size
+        object.CFrame = CFrame.new(origin + localPosition) * (rotation or CFrame.new())
+        return object
+    end
+    local ok, failure = pcall(function()
+        if id ~= "MISSING_ENTRY" then
+            part("Part", "floor", "EntryFloor", Vector3.new(6, -0.5, 0), Vector3.new(40, 1, 40))
+        end
+        if id ~= "MISSING_EXIT" then
+            part("Part", "platform", "ExitPlatform", Vector3.new(14.65, 19.5, 0), Vector3.new(20, 1, 20))
+        end
+        local class = id == "NAMED_WALL" and "Part" or "TrussPart"
+        local name = id == "NAMED_WALL" and "Ladder" or "FixtureTruss"
+        local rotation = id == "SIDEWAYS_TRUSS" and CFrame.Angles(0, 0, math.pi * 0.5) or nil
+        part(class, "climbable", name, Vector3.new(0, 12, 0), Vector3.new(2, 26, 2), rotation)
+        if id == "CORRIDOR_BLOCKED" then
+            part("Part", "obstacle", "BlockingCeiling", Vector3.new(0, 10, 0), Vector3.new(50, 1, 50))
+        end
+    end)
+    if not ok then
+        context:cleanup()
+        error("Could not create controlled CLIMB geometry: " .. tostring(failure))
+    end
+    local function surface(x, y, z, support)
+        local point = origin + Vector3.new(x, y, z)
+        return {
+            x = point.X, y = point.Y, z = point.Z,
+            nx = 0, ny = 1, nz = 0, clear = true,
+            instanceName = support and support.Name or "MissingFixtureSupport",
+            metadata = { part = support },
+        }
+    end
+    context.fromSurface = surface(6, 0, 0, context.parts.floor)
+    context.toSurface = surface(6, 20, 0, context.parts.platform)
+    if id == "UPRIGHT_DOWN" then
+        context.fromSurface, context.toSurface = context.toSurface, context.fromSurface
+    end
+    -- Graph bounds must have positive extent. Extent smaller than cellSize
+    -- still samples exactly one (6,0) column through both real fixture floors.
+    context.graphConfig = {
+        minX = origin.X + 6, maxX = origin.X + 6.001,
+        minZ = origin.Z, maxZ = origin.Z + 0.001,
+        minY = origin.Y - 4, maxY = origin.Y + 40, cellSize = 8,
+    }
+    return context
+end
+
+local function caseClose(left, right, tolerance)
+    return type(left) == "number" and type(right) == "number"
+        and math.abs(left - right) <= (tolerance or 0.02)
+end
+
+local function casePointMatches(point, x, y, z)
+    return type(point) == "table" and caseClose(point.x, x)
+        and caseClose(point.y, y) and caseClose(point.z, z)
+end
+
+local function caseCounter(adapter, name)
+    return type(adapter.climbDiagnostics) == "table"
+        and (tonumber(adapter.climbDiagnostics[name]) or 0) or 0
+end
+
+-- run returns a result even when the adapter/build encounters an error:
+-- {id,name,expected,passed,accepted,reason,detailReason,metadata,
+--  checks,candidates,acceptedChecks,assertions,failures,failureSummary,...}.
+-- checks/candidates/acceptedChecks are counter deltas; assertions is an array
+-- of {name,passed,detail}. Graph cases add graphValid,nodeCount,edgeCount,
+-- iterations,graphErrors,graphStats,graphRoutes. No returned pass is a movement trial.
+function ClimbDiagnosticCases.run(context, adapter, GraphModule)
+    local result = {
+        id = context.id, name = context.name, expected = caseCopy(context.expected),
+        passed = false, accepted = false, assertions = {}, failures = {},
+        metadata = {}, checks = 0, candidates = 0, acceptedChecks = 0,
+        scope = "real-engine geometry queries only; no avatar movement",
+    }
+    local before = {
+        checks = caseCounter(adapter, "checks"), candidates = caseCounter(adapter, "candidates"),
+        accepted = caseCounter(adapter, "accepted"),
+    }
+    local function check(name, condition, detail)
+        local item = { name = name, passed = condition == true, detail = detail }
+        result.assertions[#result.assertions + 1] = item
+        if not item.passed then
+            result.failures[#result.failures + 1] = name .. (detail and (": " .. tostring(detail)) or "")
+        end
+        return item.passed
+    end
+    local function validateRoute(metadata, from, destination, label)
+        label = label or "route"
+        check(label .. " model remains geometric", metadata.model == "upright-climb-transfer"
+            and metadata.executionValidated == false,
+            "model=" .. tostring(metadata.model) .. ", executionValidated=" .. tostring(metadata.executionValidated))
+        check(label .. " uses the actual upright TrussPart", metadata.climbablePart == context.parts.climbable
+            and metadata.climbableSignal == "TrussPart",
+            "signal=" .. tostring(metadata.climbableSignal) .. ", part=" .. tostring(metadata.partName))
+        check(label .. " uses the expected +X face", metadata.contactFace == "+X", tostring(metadata.contactFace))
+        check(label .. " has four ordered waypoints", type(metadata.waypoints) == "table" and #metadata.waypoints == 4)
+        check(label .. " preserves the entry contact", casePointMatches(metadata.entry,
+            context.origin.X + 2.8, from.y, context.origin.Z))
+        check(label .. " preserves the exit contact", casePointMatches(metadata.exit,
+            context.origin.X + 2.8, destination.y, context.origin.Z))
+        if type(metadata.waypoints) == "table" then
+            check(label .. " preserves the endpoint positions", casePointMatches(metadata.waypoints[1], from.x, from.y, from.z)
+                and casePointMatches(metadata.waypoints[4], destination.x, destination.y, destination.z))
+            check(label .. " stores entry then exit contacts", casePointMatches(metadata.waypoints[2],
+                context.origin.X + 2.8, from.y, context.origin.Z)
+                and casePointMatches(metadata.waypoints[3], context.origin.X + 2.8, destination.y, context.origin.Z))
+        end
+        check(label .. " keeps contact handoffs bounded", caseClose(metadata.handoffBound, 1.9)
+            and type(metadata.entryHandoff) == "number" and metadata.entryHandoff >= 0
+            and metadata.entryHandoff <= 1.92
+            and type(metadata.exitHandoff) == "number" and metadata.exitHandoff >= 0
+            and metadata.exitHandoff <= 1.92)
+    end
+
+    local ok, runtimeFailure = pcall(function()
+        if context.id ~= "GRAPH_CONTRACT" then
+            local accepted, metadata = adapter:canTraverse(context.fromSurface, context.toSurface, "CLIMB", context.config)
+            result.accepted = accepted == true
+            result.metadata = type(metadata) == "table" and metadata or {}
+            result.reason = result.metadata.reason or (result.accepted and "ACCEPTED" or "MISSING_DIAGNOSTIC")
+            result.detailReason = result.metadata.detailReason
+            check("adapter returns a boolean and diagnostic table", type(accepted) == "boolean" and type(metadata) == "table")
+            check("acceptance matches the controlled case", result.accepted == context.expected.accepted,
+                "expected=" .. tostring(context.expected.accepted) .. ", observed=" .. tostring(accepted)
+                    .. ", reason=" .. tostring(result.reason) .. "/" .. tostring(result.detailReason))
+            if context.expected.accepted and result.accepted then
+                validateRoute(result.metadata, context.fromSurface, context.toSurface)
+                if context.id == "UPRIGHT_UP" then
+                    check("upper exit uses a small explicit handoff", result.metadata.entryHandoff == 0
+                        and (result.metadata.exitHandoff or 0) > 0)
+                else
+                    check("upper entry uses a small explicit handoff", result.metadata.exitHandoff == 0
+                        and (result.metadata.entryHandoff or 0) > 0)
+                end
+            elseif not context.expected.accepted then
+                check("rejection identifies the intended condition", result.reason == context.expected.reason,
+                    "expected=" .. tostring(context.expected.reason) .. ", observed=" .. tostring(result.reason))
+                if context.expected.detailReason then
+                    check("support rejection retains its cause", result.detailReason == context.expected.detailReason,
+                        "expected=" .. context.expected.detailReason .. ", observed=" .. tostring(result.detailReason))
+                end
+                if context.expected.obstruction then
+                    check("corridor rejection names the test slab", result.metadata.obstructionName == context.expected.obstruction,
+                        tostring(result.metadata.obstructionName))
+                end
+                if context.id == "SIDEWAYS_TRUSS" then
+                    check("orientation rejection records a horizontal truss axis", type(result.metadata.upY) == "number"
+                        and math.abs(result.metadata.upY) < 0.01, tostring(result.metadata.upY))
+                end
+            end
+        else
+            assert(type(GraphModule) == "table" and type(GraphModule.new) == "function",
+                "GraphModule is required for GRAPH_CONTRACT")
+            local builder, buildError = GraphModule.new(context.graphConfig, adapter)
+            if not check("one-column graph initializes", builder ~= nil, tostring(buildError)) then
+                result.reason = "GRAPH_INIT_FAILED"
+                return
+            end
+            result.iterations = 0
+            for iteration = 1, 64 do
+                if builder:isDone() then break end
+                builder:step(8)
+                result.iterations = iteration
+            end
+            local status = builder:getStatus()
+            result.graphStats = status.stats
+            if not check("graph work finishes within 64 iterations", builder:isDone() and status.failed ~= true,
+                "phase=" .. tostring(status.phase) .. ", error=" .. tostring(status.error)) then
+                result.reason = status.failed and "GRAPH_BUILD_FAILED" or "GRAPH_WORK_BUDGET_EXCEEDED"
+                return
+            end
+            local graph, graphError = builder:getGraph()
+            if not check("completed builder returns a graph", type(graph) == "table", tostring(graphError)) then
+                result.reason = "GRAPH_UNAVAILABLE"
+                return
+            end
+            result.graphValid, result.graphErrors = GraphModule.validateGraph(graph)
+            check("graph structure validates", result.graphValid == true,
+                type(result.graphErrors) == "table" and table.concat(result.graphErrors, "; ") or tostring(result.graphErrors))
+            local nodeCount, edgeCount, routes = 0, 0, {}
+            local ascendingLinks, descendingLinks = 0, 0
+            for _, node in pairs(graph.nodes) do
+                nodeCount = nodeCount + 1
+                check("sampled node belongs to a fixture floor", node.metadata
+                    and (node.metadata.part == context.parts.floor or node.metadata.part == context.parts.platform))
+                check("sampled node uses the actual fixture surface height", node.metadata
+                    and ((node.metadata.part == context.parts.floor and caseClose(node.y, context.origin.Y))
+                        or (node.metadata.part == context.parts.platform and caseClose(node.y, context.origin.Y + 20))))
+            end
+            for fromId, outgoing in pairs(graph.edges) do
+                local from = graph.nodes[fromId]
+                for _, edge in ipairs(outgoing) do
+                    edgeCount = edgeCount + 1
+                    check("graph edge is an accepted CLIMB", edge.kind == "CLIMB", tostring(edge.kind))
+                    if edge.kind == "CLIMB" and type(edge.metadata) == "table" then
+                        local destination = graph.nodes[edge.to]
+                        validateRoute(edge.metadata, from, destination, "graph route " .. edgeCount)
+                        routes[#routes + 1] = { from = fromId, to = edge.to, kind = edge.kind, metadata = edge.metadata }
+                        if destination.y > from.y then ascendingLinks = ascendingLinks + 1 end
+                        if destination.y < from.y then descendingLinks = descendingLinks + 1 end
+                    else
+                        check("graph edge retains its validated metadata", false)
+                    end
+                end
+            end
+            result.nodeCount, result.edgeCount, result.graphRoutes = nodeCount, edgeCount, routes
+            result.ascendingLinks, result.descendingLinks = ascendingLinks, descendingLinks
+            result.metadata = { model = "controlled-climb-graph", executionValidated = false, routes = routes }
+            result.accepted = edgeCount == 2 and #routes == 2 and ascendingLinks == 1 and descendingLinks == 1
+            result.reason = result.accepted and "ACCEPTED" or "GRAPH_CLIMB_CONTRACT_MISMATCH"
+            check("native sampling discovers exactly two levels", nodeCount == 2
+                and status.stats.sampledCells == 1 and status.stats.acceptedSurfaces == 2,
+                "nodes=" .. nodeCount .. ", cells=" .. tostring(status.stats.sampledCells)
+                    .. ", acceptedSurfaces=" .. tostring(status.stats.acceptedSurfaces))
+            check("both directed climb links are present", result.accepted,
+                "edges=" .. edgeCount .. ", climbRoutes=" .. #routes
+                    .. ", ascending=" .. ascendingLinks .. ", descending=" .. descendingLinks)
+            check("graph retains successful climb prechecks without duplicate validation", status.stats.climbLinksFound == 2
+                and status.stats.adapterErrors == 0,
+                "climbLinksFound=" .. tostring(status.stats.climbLinksFound) .. ", adapterErrors=" .. tostring(status.stats.adapterErrors))
+        end
+    end)
+    result.checks = caseCounter(adapter, "checks") - before.checks
+    result.candidates = caseCounter(adapter, "candidates") - before.candidates
+    result.acceptedChecks = caseCounter(adapter, "accepted") - before.accepted
+    if not ok then
+        result.reason = "CASE_RUNTIME_ERROR"
+        result.error = tostring(runtimeFailure)
+        check("controlled case completes without a runtime error", false, result.error)
+    else
+        local expectedChecks = context.id == "GRAPH_CONTRACT" and 2 or 1
+        local expectedCandidates = context.id == "NAMED_WALL" and 0 or expectedChecks
+        check("climb diagnostics count the actual checks", result.checks == expectedChecks,
+            "expected=" .. expectedChecks .. ", observed=" .. result.checks)
+        check("recognition counts only the intended fixture candidate", result.candidates == expectedCandidates,
+            "expected=" .. expectedCandidates .. ", observed=" .. result.candidates)
+        local expectedAccepts = context.expected.accepted and expectedChecks or 0
+        check("climb diagnostics count the accepted checks", result.acceptedChecks == expectedAccepts,
+            "expected=" .. expectedAccepts .. ", observed=" .. result.acceptedChecks)
+    end
+    result.passed = ok and #result.failures == 0
+    result.failureSummary = table.concat(result.failures, "; ")
+    return result
+end
+
+-- UI-only helpers for the controlled CLIMB diagnostic.
+-- All objects belong to PlayerGui; clipboard support is optional.
+local function refreshRunnerUI(runner)
+    if runner.closed or not runner.ui then return end
+    local ui = runner.ui
+    pcall(function()
+        if not ui.output or not ui.output.Parent then return end
+        local text = table.concat(runner.logs or {}, "\n")
+        if ui.output.Text ~= text then ui.output.Text = text end
+        local bounds = ui.output.TextBounds
+        local height = math.max(30, (bounds and bounds.Y or 0) + 12)
+        ui.output.Size = UDim2.new(1, -14, 0, height)
+        ui.scroll.CanvasSize = UDim2.new(0, 0, 0, height + 8)
+        local window = ui.scroll.AbsoluteWindowSize
+        local windowHeight = window and window.Y or 0
+        ui.scroll.CanvasPosition = Vector2.new(0, math.max(0, height + 8 - windowHeight))
+    end)
+end
+
+local function createRunnerUI(runner, playerGui)
+    local ui = {}
+    runner.ui = ui
+    runner.connections = runner.connections or {}
+
+    local function connect(signal, callback)
+        local connection = signal:Connect(function(...)
+            if not runner.closed then callback(...) end
+        end)
+        runner.connections[#runner.connections + 1] = connection
+        return connection
+    end
+
+    local function corner(parent, pixels)
+        local item = Instance.new("UICorner")
+        item.CornerRadius = UDim.new(0, pixels)
+        item.Parent = parent
+    end
+
+    local function label(parent, name, text, position, size, fontSize)
+        local item = Instance.new("TextLabel")
+        item.Name = name
+        item.BackgroundTransparency = 1
+        item.Position = position
+        item.Size = size
+        item.Font = Enum.Font.Gotham
+        item.Text = text
+        item.TextColor3 = Color3.fromRGB(225, 232, 243)
+        item.TextSize = fontSize
+        item.TextXAlignment = Enum.TextXAlignment.Left
+        item.TextYAlignment = Enum.TextYAlignment.Center
+        item.Parent = parent
+        return item
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SproutFinderFix42AClimbDiagnostic"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = false
+    gui.DisplayOrder = 9999
+    runner.gui = gui
+    gui.Parent = playerGui
+
+    local panel = Instance.new("Frame")
+    panel.Name = "ClimbDiagnosticPanel"
+    panel.Position = UDim2.new(0, 10, 0, 10)
+    panel.Size = UDim2.new(0.94, -20, 0.46, 0)
+    panel.BackgroundColor3 = Color3.fromRGB(18, 23, 32)
+    panel.BackgroundTransparency = 0.04
+    panel.BorderSizePixel = 0
+    panel.Parent = gui
+    ui.panel = panel
+    corner(panel, 10)
+
+    local limits = Instance.new("UISizeConstraint")
+    limits.MinSize = Vector2.new(260, 235)
+    limits.MaxSize = Vector2.new(720, 350)
+    limits.Parent = panel
+
+    local title = label(panel, "Title", "SPROUTFINDER  |  " .. tostring(runner.version),
+        UDim2.new(0, 12, 0, 6), UDim2.new(1, -82, 0, 24), 12)
+    title.Font = Enum.Font.GothamBold
+    title.TextTruncate = Enum.TextTruncate.AtEnd
+    local subtitle = label(panel, "Subtitle", "Controlled CLIMB geometry test",
+        UDim2.new(0, 12, 0, 31), UDim2.new(1, -24, 0, 18), 11)
+    subtitle.TextColor3 = Color3.fromRGB(160, 179, 205)
+
+    ui.status = label(panel, "Status", "Loading CLIMB checks...",
+        UDim2.new(0, 12, 0, 53), UDim2.new(1, -24, 0, 32), 12)
+    ui.status.TextColor3 = Color3.fromRGB(116, 196, 255)
+    ui.status.TextWrapped = true
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = "LogScroll"
+    scroll.Position = UDim2.new(0, 10, 0, 91)
+    scroll.Size = UDim2.new(1, -20, 1, -161)
+    scroll.BackgroundColor3 = Color3.fromRGB(10, 14, 21)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 6
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    scroll.Parent = panel
+    ui.scroll = scroll
+    corner(scroll, 5)
+
+    local output = Instance.new("TextBox")
+    output.Name = "LogText"
+    output.Position = UDim2.new(0, 5, 0, 4)
+    output.Size = UDim2.new(1, -14, 0, 30)
+    output.BackgroundTransparency = 1
+    output.ClearTextOnFocus = false
+    output.MultiLine = true
+    output.TextWrapped = true
+    output.Text = ""
+    output.TextColor3 = Color3.fromRGB(221, 231, 242)
+    output.Font = Enum.Font.Code
+    output.TextSize = 11
+    output.TextXAlignment = Enum.TextXAlignment.Left
+    output.TextYAlignment = Enum.TextYAlignment.Top
+    output.TextEditable = false
+    output.Parent = scroll
+    ui.output = output
+
+    local function button(name, text, x, width, color, callback)
+        local item = Instance.new("TextButton")
+        item.Name = name
+        item.Position = UDim2.new(x, 10, 1, -44)
+        item.Size = UDim2.new(width, -14, 0, 34)
+        item.BackgroundColor3 = color
+        item.BorderSizePixel = 0
+        item.Font = Enum.Font.GothamBold
+        item.Text = text
+        item.TextSize = 11
+        item.TextColor3 = Color3.fromRGB(255, 255, 255)
+        item.Parent = panel
+        corner(item, 6)
+        connect(item.Activated, callback)
+        return item
+    end
+
+    ui.scanButton = button("ScanAgain", "TEST AGAIN", 0, 0.40,
+        Color3.fromRGB(33, 102, 156), function()
+            local started, reason = runner:start()
+            if started == false then
+                runner:log("INFO", tostring(reason or "A diagnostic is already active."))
+            end
+        end)
+    ui.stopButton = button("Stop", "STOP", 0.40, 0.27,
+        Color3.fromRGB(155, 57, 61), function()
+            runner:stop("Stopped by user")
+        end)
+    ui.copyStatus = label(panel, "CopyStatus", "COPY LOG includes the controlled test results.",
+        UDim2.new(0, 12, 1, -68), UDim2.new(1, -24, 0, 20), 10)
+    ui.copyStatus.TextColor3 = Color3.fromRGB(160, 179, 205)
+    ui.copyStatus.TextTruncate = Enum.TextTruncate.AtEnd
+
+    ui.copyButton = button("CopyLog", "COPY LOG", 0.67, 0.33,
+        Color3.fromRGB(59, 78, 104), function()
+            local text = table.concat(runner.logs or {}, "\n")
+            local copied = false
+            if type(setclipboard) == "function" then
+                local ok, result = pcall(setclipboard, text)
+                copied = ok and result ~= false
+            end
+            if copied then
+                ui.copyStatus.Text = "Log copied to clipboard."
+            else
+                pcall(function()
+                    output:CaptureFocus()
+                    output.CursorPosition = #output.Text + 1
+                    output.SelectionStart = 1
+                end)
+                ui.copyStatus.Text = "Select the log text and copy it."
+            end
+        end)
+
+    local hide = Instance.new("TextButton")
+    hide.Name = "Hide"
+    hide.Position = UDim2.new(1, -66, 0, 8)
+    hide.Size = UDim2.new(0, 56, 0, 25)
+    hide.BackgroundColor3 = Color3.fromRGB(53, 64, 82)
+    hide.BorderSizePixel = 0
+    hide.Text = "HIDE"
+    hide.Font = Enum.Font.GothamBold
+    hide.TextSize = 10
+    hide.TextColor3 = Color3.fromRGB(235, 240, 248)
+    hide.Parent = panel
+    corner(hide, 5)
+
+    local reopen = Instance.new("TextButton")
+    reopen.Name = "Reopen"
+    reopen.Position = UDim2.new(0, 10, 0, 10)
+    reopen.Size = UDim2.new(0, 155, 0, 38)
+    reopen.BackgroundColor3 = Color3.fromRGB(33, 102, 156)
+    reopen.BorderSizePixel = 0
+    reopen.Text = "CLIMB TEST LOG"
+    reopen.Font = Enum.Font.GothamBold
+    reopen.TextSize = 11
+    reopen.TextColor3 = Color3.fromRGB(255, 255, 255)
+    reopen.Visible = false
+    reopen.Parent = gui
+    corner(reopen, 7)
+    ui.reopen = reopen
+    connect(hide.Activated, function()
+        panel.Visible = false
+        reopen.Visible = true
+    end)
+    connect(reopen.Activated, function()
+        panel.Visible = true
+        reopen.Visible = false
+        refreshRunnerUI(runner)
+    end)
+
+    -- Text bounds can settle one render step after a log update or resize.
+    connect(output:GetPropertyChangedSignal("TextBounds"), function()
+        refreshRunnerUI(runner)
+    end)
+    refreshRunnerUI(runner)
+    return gui
+end
+
+-- This runner owns only its console and a temporary WorldModel in PlayerGui.
+-- The embedded v2.5 graph/adapter is unchanged; no character is moved.
+local function describeDiagnosticError(value)
+    local message = tostring(value)
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+        local ok, trace = pcall(debug.traceback, message, 2)
+        if ok then return trace end
+    end
+    return message
+end
+
+local diagnosticEnvironment = _G
+if type(getgenv) == "function" then
+    local ok, environment = pcall(getgenv)
+    if ok and type(environment) == "table" then diagnosticEnvironment = environment end
+end
+local diagnosticKey = "__SproutFinderFix42AClimbDiagnostic"
+local runner = {
+    version = "Fix42-A CLIMB check v1.0",
+    coreVersion = GraphModule.VERSION,
+    state = "LOADING", running = false, closed = false, generation = 0,
+    logs = {}, connections = {}, activeRun = nil,
+    settings = { maxRunSeconds = 30, startupWaitSeconds = 10 },
+}
+
+function runner:log(level, message)
+    if self.closed then return end
+    local line = "[" .. tostring(level) .. "] " .. tostring(message)
+    self.logs[#self.logs + 1] = line
+    while #self.logs > 240 do table.remove(self.logs, 1) end
+    local output = level == "ERROR" and warn or print
+    if type(output) == "function" then pcall(output, "[SproutFinder CLIMB] " .. line) end
+    refreshRunnerUI(self)
+end
+
+function runner:setStatus(state, message)
+    if self.closed then return end
+    self.state, self.statusText = state, tostring(message)
+    if self.ui and self.ui.status then
+        pcall(function()
+            self.ui.status.Text = self.statusText
+            local color = Color3.fromRGB(116, 196, 255)
+            if state == "ERROR" or state == "FAILED" then color = Color3.fromRGB(255, 135, 135)
+            elseif state == "COMPLETE" then color = Color3.fromRGB(126, 225, 160)
+            elseif state == "STOPPED" then color = Color3.fromRGB(255, 210, 120) end
+            self.ui.status.TextColor3 = color
+        end)
+    end
+end
+
+local function cleanupError(run, stage, message)
+    run.cleanupErrors = run.cleanupErrors or {}
+    run.cleanupErrors[#run.cleanupErrors + 1] = stage .. ": " .. tostring(message)
+end
+
+local function releaseDiagnosticCase(run)
+    local adapter = run.adapter
+    run.adapter = nil
+    if adapter then
+        local ok, failure = pcall(function() adapter:destroy() end)
+        if not ok then cleanupError(run, "adapter", failure) end
+    end
+    local context = run.context
+    run.context = nil
+    if context and context.folder then
+        local ok, failure = pcall(function() context.folder:Destroy() end)
+        if not ok then cleanupError(run, "case folder", failure) end
+    end
+end
+
+local function releaseDiagnosticRun(run)
+    if not run then return end
+    releaseDiagnosticCase(run)
+    for _, field in ipairs({ "calibration", "worldModel", "viewport" }) do
+        local object = run[field]
+        run[field] = nil
+        if object then
+            local ok, failure = pcall(function() object:Destroy() end)
+            if not ok then cleanupError(run, field, failure) end
+        end
+    end
+end
+
+function runner:stop(reason)
+    if self.closed then return false end
+    self.generation = self.generation + 1
+    local run = self.activeRun
+    self.activeRun, self.running = nil, false
+    releaseDiagnosticRun(run)
+    self:setStatus("STOPPED", reason or "Diagnostic stopped. Use TEST AGAIN to retry.")
+    self:log("INFO", reason or "Diagnostic stopped; temporary test objects removed.")
+    if run and #(run.cleanupErrors or {}) > 0 then
+        self.lastError = table.concat(run.cleanupErrors, "; ")
+        self:setStatus("ERROR", "Cleanup reported an error. Copy the log.")
+        self:log("ERROR", "DIAGNOSTIC_CLEANUP_FAILED: " .. self.lastError)
+    end
+    return true
+end
+
+function runner:shutdown(reason)
+    if self.closed then return end
+    self:stop(reason or "Replaced by a new diagnostic execution")
+    self.closed, self.state = true, "CLOSED"
+    for _, connection in ipairs(self.connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    self.connections = {}
+    if self.gui then pcall(function() self.gui:Destroy() end) end
+    self.gui, self.ui = nil, nil
+    if diagnosticEnvironment[diagnosticKey] == self then diagnosticEnvironment[diagnosticKey] = nil end
+end
+
+local function nativeRayParams(exclusions)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions or {}
+    params.IgnoreWater = true
+    return params
+end
+
+local function nativeOverlapParams(exclusions)
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions or {}
+    params.MaxParts = 100
+    return params
+end
+
+local function nativePreflight(run, active)
+    local worldModel = run.worldModel
+    local calibration = Instance.new("Folder")
+    calibration.Name = "NativeQueryPreflight"
+    run.calibration = calibration
+    calibration.Parent = worldModel
+    local function part(className, name, position, size)
+        local item = Instance.new(className)
+        item.Parent = calibration
+        item.Name = name
+        item.Anchored, item.CanCollide = true, true
+        item.CanTouch, item.CanQuery = false, true
+        item.Size, item.CFrame = size, CFrame.new(position)
+        return item
+    end
+    local floor = part("Part", "PreflightFloor", Vector3.new(0, -0.5, 0), Vector3.new(8, 1, 8))
+    local truss = part("TrussPart", "PreflightTruss", Vector3.new(0, 5, 0), Vector3.new(2, 8, 2))
+    local blocker = part("Part", "PreflightBlocker", Vector3.new(1.5, 5, 0), Vector3.new(0.5, 1, 1))
+    local function has(parts, expected)
+        local found = false
+        for _, item in ipairs(parts) do
+            assert(item:IsDescendantOf(calibration), "OUTSIDE_PREFLIGHT_OBJECT")
+            if item == expected then found = true end
+        end
+        return found
+    end
+    local function verify()
+        local origin, direction = Vector3.new(3, 3, 0), Vector3.new(0, -5, 0)
+        local hit = worldModel:Raycast(origin, direction, nativeRayParams())
+        assert(hit and hit.Instance == floor, "NATIVE_RAY_FLOOR_MISSING")
+        assert(math.abs(hit.Position.Y) <= 0.05 and hit.Normal.Y >= 0.9, "NATIVE_RAY_FLOOR_GEOMETRY")
+        assert(worldModel:Raycast(origin, direction, nativeRayParams({ floor })) == nil,
+            "NATIVE_RAY_PART_EXCLUSION_FAILED")
+        assert(worldModel:Raycast(origin, direction, nativeRayParams({ calibration })) == nil,
+            "NATIVE_RAY_FOLDER_EXCLUSION_FAILED")
+        local box, size = CFrame.new(0, -0.5, 0), Vector3.new(6, 0.5, 6)
+        assert(has(worldModel:GetPartBoundsInBox(box, size, nativeOverlapParams()), floor),
+            "NATIVE_OVERLAP_FLOOR_MISSING")
+        assert(#worldModel:GetPartBoundsInBox(box, size, nativeOverlapParams({ floor })) == 0,
+            "NATIVE_OVERLAP_PART_EXCLUSION_FAILED")
+        local bodyBox, bodySize = CFrame.new(0, 5, 0), Vector3.new(3.5, 5.5, 3.5)
+        local all = worldModel:GetPartBoundsInBox(bodyBox, bodySize, nativeOverlapParams())
+        assert(has(all, truss) and has(all, blocker), "NATIVE_OVERLAP_BODY_GEOMETRY_MISSING")
+        local filtered = worldModel:GetPartBoundsInBox(bodyBox, bodySize, nativeOverlapParams({ truss }))
+        assert(not has(filtered, truss) and has(filtered, blocker), "NATIVE_OVERLAP_TRUSS_EXCLUSION_FAILED")
+        assert(#worldModel:GetPartBoundsInBox(bodyBox, bodySize, nativeOverlapParams({ calibration })) == 0,
+            "NATIVE_OVERLAP_FOLDER_EXCLUSION_FAILED")
+        return true
+    end
+    local failure
+    for attempt = 1, 3 do
+        task.wait() -- Give newly parented shapes a bounded registration opportunity.
+        if not active() then return false, "CANCELLED" end
+        local ok, result = pcall(verify)
+        if ok and result == true then
+            calibration:Destroy()
+            run.calibration = nil
+            return true, { attempts = attempt, backend = "WorldModel" }
+        end
+        failure = tostring(result)
+    end
+    error("WORLD_MODEL_QUERY_PREFLIGHT_FAILED: " .. tostring(failure))
+end
+
+local function number(value)
+    return type(value) == "number" and string.format("%.2f", value) or "unknown"
+end
+
+local function caseLine(result)
+    local line = tostring(result.id) .. " " .. tostring(result.name)
+        .. "; accepted=" .. tostring(result.accepted)
+        .. "; reason=" .. tostring(result.reason or "none")
+    if result.detailReason then line = line .. "/" .. tostring(result.detailReason) end
+    if result.message then line = line .. "; " .. tostring(result.message) end
+    if result.failureSummary and result.failureSummary ~= "" then
+        line = line .. "; failedChecks=" .. tostring(result.failureSummary)
+    end
+    if result.candidates ~= nil then line = line .. "; candidates=" .. tostring(result.candidates) end
+    if result.checks ~= nil then line = line .. "; checks=" .. tostring(result.checks) end
+    if result.acceptedChecks ~= nil then line = line .. "; acceptedChecks=" .. tostring(result.acceptedChecks) end
+    local metadata = result.metadata
+    if type(metadata) == "table" then
+        if metadata.model then line = line .. "; model=" .. tostring(metadata.model) end
+        if metadata.contactFace then line = line .. "; face=" .. tostring(metadata.contactFace) end
+        if type(metadata.waypoints) == "table" then line = line .. "; waypoints=" .. #metadata.waypoints end
+        if metadata.entryHandoff ~= nil then
+            line = line .. "; entryHandoff=" .. number(metadata.entryHandoff)
+                .. "; exitHandoff=" .. number(metadata.exitHandoff)
+                .. "; handoffBound=" .. number(metadata.handoffBound)
+        end
+        if metadata.obstructionName then line = line .. "; blocker=" .. tostring(metadata.obstructionName) end
+    end
+    if result.nodeCount ~= nil then
+        line = line .. "; graphNodes=" .. tostring(result.nodeCount)
+            .. "; graphEdges=" .. tostring(result.edgeCount)
+            .. "; climbEdges=" .. tostring(result.climbEdges
+                or (type(result.graphRoutes) == "table" and #result.graphRoutes or 0))
+    end
+    return line
+end
+
+function runner:start()
+    if self.closed then return false, "This diagnostic instance has been replaced." end
+    if self.running then return false, "A diagnostic is already active. Use STOP first." end
+    if not self.player or not self.gui or not self.gui.Parent then return false, "The diagnostic console is not ready." end
+    self.generation = self.generation + 1
+    self.runCount = (self.runCount or 0) + 1
+    local run = { generation = self.generation, id = self.runCount, cases = {}, cleanupErrors = {} }
+    self.activeRun, self.running = run, true
+    self.lastResult, self.lastError = nil, nil
+    local function active()
+        return not self.closed and self.activeRun == run and self.generation == run.generation
+            and diagnosticEnvironment[diagnosticKey] == self
+    end
+    self:setStatus("PREFLIGHT", "Checking the isolated engine-query backend...")
+    self:log("INFO", "Starting CLIMB diagnostic #" .. run.id .. "; core=" .. tostring(self.coreVersion)
+        .. "; backend=WorldModel; physical execution=pending")
+    task.spawn(function()
+        local ok, failure = xpcall(function()
+            if not active() then return end
+            local startedAt = os.clock()
+            local viewport = Instance.new("ViewportFrame")
+            run.viewport = viewport
+            viewport.Name = "SproutFinderClimbQueryViewport"
+            viewport.Size = UDim2.new(0, 1, 0, 1)
+            viewport.Position = UDim2.new(0, 0, 0, 0)
+            viewport.BackgroundTransparency = 1
+            viewport.ImageTransparency = 1
+            viewport.Visible = true
+            viewport.Parent = self.gui
+            local worldModel = Instance.new("WorldModel")
+            run.worldModel = worldModel
+            worldModel.Name = "SproutFinderClimbQueryWorld"
+            worldModel.Parent = viewport
+            local preflightPassed, preflight = nativePreflight(run, active)
+            if not active() then return end
+            if not preflightPassed then error("WORLD_MODEL_QUERY_PREFLIGHT_FAILED: " .. tostring(preflight)) end
+            run.preflight = preflight
+            self:log("PASS", "Native query preflight: support ray, overlaps, part/folder exclusions, and truss-contact filtering.")
+            local definitions = ClimbDiagnosticCases.list()
+            run.total, run.passed, run.failed = #definitions, 0, 0
+            for index, definition in ipairs(definitions) do
+                if not active() then return end
+                if os.clock() - startedAt > self.settings.maxRunSeconds then
+                    error("DIAGNOSTIC_TIMEOUT: exceeded " .. self.settings.maxRunSeconds .. " seconds")
+                end
+                assert(#worldModel:GetDescendants() == 0, "DIAGNOSTIC_CASE_ISOLATION_FAILED: previous geometry remains")
+                self:setStatus("RUNNING", "CLIMB check " .. index .. "/" .. #definitions .. ": " .. tostring(definition.name))
+                local caseOk, result = xpcall(function()
+                    local context = ClimbDiagnosticCases.create(definition.id, worldModel, Vector3.new(0, 0, 0))
+                    run.context = context
+                    self.currentCase = definition.id
+                    task.wait()
+                    if not active() then return nil end
+                    local adapter = AdapterModule.new({ workspace = worldModel, minY = -4, maxY = 40, maxRayLayers = 8 })
+                    run.adapter = adapter
+                    return ClimbDiagnosticCases.run(context, adapter, GraphModule)
+                end, describeDiagnosticError)
+                releaseDiagnosticCase(run)
+                if not active() then return end
+                if not caseOk then
+                    result = { id = definition.id, name = definition.name, passed = false,
+                        accepted = false, reason = "DIAGNOSTIC_CASE_ERROR", message = tostring(result) }
+                end
+                if type(result) ~= "table" then error("DIAGNOSTIC_RESULT_INVALID: " .. tostring(definition.id)) end
+                result.id, result.name = result.id or definition.id, result.name or definition.name
+                run.cases[#run.cases + 1] = result
+                if result.passed == true then run.passed = run.passed + 1 else run.failed = run.failed + 1 end
+                self:log(result.passed == true and "PASS" or "FAIL", caseLine(result))
+                task.wait()
+            end
+            run.elapsed = os.clock() - startedAt
+        end, describeDiagnosticError)
+        releaseDiagnosticRun(run)
+        if not active() then return end
+        self.running, self.activeRun, self.currentCase = false, nil, nil
+        if #(run.cleanupErrors or {}) > 0 then
+            ok = false
+            failure = "DIAGNOSTIC_CLEANUP_FAILED: " .. table.concat(run.cleanupErrors, "; ")
+        end
+        if not ok then
+            self.lastError = tostring(failure)
+            self:setStatus("ERROR", "Diagnostic could not complete. Use COPY LOG.")
+            self:log("ERROR", failure)
+            self:log("INFO", "No live CLIMB acceptance result is claimed for this incomplete run.")
+            return
+        end
+        self.lastResult = {
+            cases = run.cases, passed = run.passed, failed = run.failed, total = run.total,
+            preflightPassed = true, preflight = run.preflight,
+            backend = "WorldModel", coreVersion = self.coreVersion, runId = run.id,
+            elapsed = run.elapsed, physicalMovementValidated = false,
+        }
+        self:log("INFO", "CLIMB diagnostic summary: passed=" .. tostring(run.passed)
+            .. "/" .. tostring(run.total) .. "; failed=" .. tostring(run.failed)
+            .. "; elapsed=" .. number(run.elapsed) .. "s")
+        self:log("INFO", "Temporary test geometry removed. The console remains available for COPY LOG.")
+        if run.failed == 0 and run.passed == run.total then
+            self:setStatus("COMPLETE", "CLIMB checks passed: " .. run.passed .. "/" .. run.total .. ". Copy the log.")
+            self:log("INFO", "Controlled CLIMB graph checks passed. Actual climbing and dismount execution remain untested.")
+        else
+            self:setStatus("FAILED", "CLIMB checks need review: " .. run.failed .. " failed. Copy the log.")
+            self:log("INFO", "A failed expectation is diagnostic evidence. Keep the core unchanged until the log is reviewed.")
+        end
+    end)
+    return true
+end
+
+local previous = diagnosticEnvironment[diagnosticKey]
+if type(previous) == "table" and type(previous.shutdown) == "function" then
+    pcall(function() previous:shutdown("Replaced by " .. runner.version) end)
+end
+diagnosticEnvironment[diagnosticKey] = runner
+runner:log("INFO", "CLIMB diagnostic file loaded; embedded core=" .. tostring(runner.coreVersion))
+local startupGeneration = runner.generation
+local function startupActive()
+    return not runner.closed and runner.generation == startupGeneration
+        and diagnosticEnvironment[diagnosticKey] == runner
+end
+local launchOk, launchFailure = pcall(function()
+    if type(task) ~= "table" or type(task.spawn) ~= "function" or type(task.wait) ~= "function" then
+        error("RobloxTaskUnavailable: execute the complete diagnostic in the Roblox client.")
+    end
+    task.spawn(function()
+        local ok, failure = xpcall(function()
+            if not startupActive() then return end
+            local players = game:GetService("Players")
+            local deadline = os.clock() + runner.settings.startupWaitSeconds
+            while not players.LocalPlayer do
+                if not startupActive() then return end
+                if os.clock() >= deadline then error("LocalPlayerUnavailable: this diagnostic needs a client session.") end
+                task.wait(0.1)
+            end
+            if not startupActive() then return end
+            runner.player = players.LocalPlayer
+            local playerGui
+            deadline = os.clock() + runner.settings.startupWaitSeconds
+            repeat
+                if not startupActive() then return end
+                playerGui = runner.player:FindFirstChild("PlayerGui")
+                if playerGui then break end
+                if os.clock() >= deadline then error("PlayerGuiUnavailable: no console parent became available.") end
+                task.wait(0.1)
+            until false
+            if not startupActive() then return end
+            createRunnerUI(runner, playerGui)
+            runner:setStatus("READY", "Loaded. Starting the controlled CLIMB checks...")
+            runner:log("INFO", "Console ready. STOP cancels; TEST AGAIN rebuilds the temporary test scene.")
+            runner:log("INFO", "The test scene uses isolated engine queries. Your character stays under your control.")
+            task.wait()
+            if startupActive() and runner.state == "READY" then runner:start() end
+        end, describeDiagnosticError)
+        if not ok and startupActive() then
+            runner.lastError = tostring(failure)
+            runner:setStatus("ERROR", "Startup failed. Copy the log or executor error.")
+            runner:log("ERROR", failure)
+        end
+    end)
+end)
+if not launchOk then
+    runner.lastError = tostring(launchFailure)
+    runner:setStatus("ERROR", "Startup failed; see executor output.")
+    runner:log("ERROR", launchFailure)
+end
+
+return { Graph = GraphModule, Adapter = AdapterModule, Runner = runner,
+    Version = runner.version, Cases = ClimbDiagnosticCases }
