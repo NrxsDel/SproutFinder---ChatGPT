@@ -1,8 +1,8 @@
--- SproutFinder Fix42-A v2.1 - directly executable graph test.
+-- SproutFinder Fix42-A v2.2 - support validation and detailed graph diagnostics.
 -- Execute this entire file once in the Roblox client after joining the game.
 -- Starts its own console and local graph scan. No loader or external modules.
 -- Scope: graph discovery/visualization only. Movement and harvesting are later milestones.
--- The v2 graph/adapter logic is retained; this revision repairs startup and diagnostics.
+-- Includes bounded support probes and examples explaining accepted/rejected transitions.
 
 local GraphModule
 do
@@ -50,7 +50,7 @@ do
 ]]
 
 local Fix42A = {}
-Fix42A.VERSION = "42-A.2.1"
+Fix42A.VERSION = "42-A.2.2"
 
 local DEFAULTS = {
     minX = -128,
@@ -285,6 +285,11 @@ function Fix42A.new(userConfig, world)
             acceptedTransitionsByKind = {},
             rejectedTransitionsByReason = {},
             rejectedTransitionsByPart = {},
+            rejectedTransitionsByDetail = {},
+            transitionFallbacks = 0,
+            transitionFallbacksByKind = {},
+            transitionDiagnostics = {},
+            diagnosticCounts = {},
             climbChecks = 0,
             climbLinksFound = 0,
             climbDetectionErrors = 0,
@@ -417,6 +422,49 @@ function Fix42A:_getNeighborNodeIds(node)
     return result
 end
 
+-- Keep a small number of examples per outcome. Counters above remain complete.
+function Fix42A:_recordTransitionDiagnostic(outcome, fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
+    metadata = type(metadata) == "table" and metadata or {}
+    local detail = metadata.detailReason
+    local reason = metadata.reason or (outcome == "ACCEPTED" and "ACCEPTED" or "REJECTED_WITHOUT_REASON")
+    local key = outcome .. ":" .. tostring(kind) .. ":" .. reason .. ":" .. tostring(detail or "")
+    if outcome == "REJECTED" and detail then
+        local detailKey = tostring(kind) .. "/" .. reason .. "/" .. detail
+        self.stats.rejectedTransitionsByDetail[detailKey] =
+            (self.stats.rejectedTransitionsByDetail[detailKey] or 0) + 1
+    end
+    if outcome == "ACCEPTED" and kind == "WALK" then return end
+    local count = self.stats.diagnosticCounts[key] or 0
+    if count >= 2 or #self.stats.transitionDiagnostics >= 24 then return end
+    self.stats.diagnosticCounts[key] = count + 1
+    local sample = {
+        outcome = outcome, kind = kind, reason = reason, detailReason = detail,
+        fromId = fromNode.id, toId = toNode.id,
+        fromX = fromNode.x, fromY = fromNode.y, fromZ = fromNode.z,
+        toX = toNode.x, toY = toNode.y, toZ = toNode.z,
+        fromPart = fromNode.instanceName or fromNode.name or "unknown",
+        toPart = toNode.instanceName or toNode.name or "unknown",
+        horizontalDistance = horizontalDistance(fromNode, toNode),
+        verticalDelta = toNode.y - fromNode.y,
+        fallbackFromKind = fallbackKind,
+    }
+    for _, keyName in ipairs({"partName", "partClass", "partPath", "expectedY", "hitY",
+        "heightDifference", "normalY", "minNormalY", "maxHeightError", "probeX", "probeY", "probeZ",
+        "attempts", "skippedNonCollidable", "skippedHumanoids", "sample", "samples"}) do
+        sample[keyName] = metadata[keyName]
+    end
+    if type(fallbackMetadata) == "table" then
+        sample.fallbackReason = fallbackMetadata.reason
+        sample.fallbackDetail = fallbackMetadata.detailReason
+        sample.fallbackSample = fallbackMetadata.sample
+        sample.fallbackSamples = fallbackMetadata.samples
+        sample.fallbackProbeX = fallbackMetadata.probeX
+        sample.fallbackProbeY = fallbackMetadata.probeY
+        sample.fallbackProbeZ = fallbackMetadata.probeZ
+    end
+    self.stats.transitionDiagnostics[#self.stats.transitionDiagnostics + 1] = sample
+end
+
 function Fix42A:_tryTransition(fromNode, toNode)
     if fromNode.id == toNode.id then return end
     local config = self.config
@@ -470,15 +518,22 @@ function Fix42A:_tryTransition(fromNode, toNode)
     end
     -- A same-height gap may be jumpable. The adapter must first reject WALK
     -- because of missing support, then explicitly validate the jump landing.
+    local precheckedKind, precheckedAllowed, precheckedMetadata
+    local fallbackKind, fallbackMetadata
     if kind == "WALK" or kind == "SLOPE" then
         local okWalk, canWalk, walkMeta = callAdapter(self.world, "canTraverse", fromNode, toNode, kind, config)
         if not okWalk then
             self.stats.adapterErrors = self.stats.adapterErrors + 1
             return
         end
+        precheckedKind, precheckedAllowed, precheckedMetadata = kind, canWalk, walkMeta
         if canWalk ~= true and type(walkMeta) == "table"
             and walkMeta.reason == "UNSUPPORTED_GAP"
             and horizontal <= (config.maxFlatGapJump or config.maxJumpHorizontal) then
+            fallbackKind, fallbackMetadata = kind, walkMeta
+            self.stats.transitionFallbacks = self.stats.transitionFallbacks + 1
+            self.stats.transitionFallbacksByKind[kind] =
+                (self.stats.transitionFallbacksByKind[kind] or 0) + 1
             kind = "JUMP"
         end
     end
@@ -488,9 +543,15 @@ function Fix42A:_tryTransition(fromNode, toNode)
     self.stats.transitionCandidatesByKind[kind] =
         (self.stats.transitionCandidatesByKind[kind] or 0) + 1
 
-    local ok, canPass, metadata = callAdapter(
-        self.world, "canTraverse", fromNode, toNode, kind, config
-    )
+    local ok, canPass, metadata
+    if precheckedKind == kind then
+        -- Reuse the exact decision just made; do not probe the same WALK twice.
+        ok, canPass, metadata = true, precheckedAllowed, precheckedMetadata
+    else
+        ok, canPass, metadata = callAdapter(
+            self.world, "canTraverse", fromNode, toNode, kind, config
+        )
+    end
     if not ok then
         self.stats.adapterErrors = self.stats.adapterErrors + 1
         return
@@ -505,6 +566,7 @@ function Fix42A:_tryTransition(fromNode, toNode)
         end
         self.stats.rejectedTransitionsByReason[reason] =
             (self.stats.rejectedTransitionsByReason[reason] or 0) + 1
+        self:_recordTransitionDiagnostic("REJECTED", fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
         return
     end
 
@@ -528,6 +590,7 @@ function Fix42A:_tryTransition(fromNode, toNode)
     self.stats.acceptedTransitions = self.stats.acceptedTransitions + 1
     self.stats.acceptedTransitionsByKind[kind] =
         (self.stats.acceptedTransitionsByKind[kind] or 0) + 1
+    self:_recordTransitionDiagnostic("ACCEPTED", fromNode, toNode, kind, metadata, fallbackKind, fallbackMetadata)
 end
 
 function Fix42A:_connectOneNode()
@@ -667,7 +730,7 @@ do
 ]]
 
 local Adapter = {}
-Adapter.VERSION = "42-A.Adapter.2.1"
+Adapter.VERSION = "42-A.Adapter.2.2"
 
 local function isFinite(value)
     return type(value) == "number"
@@ -755,6 +818,10 @@ function Adapter.new(options)
         flowerTopSet = {},
         connections = {},
         closed = false,
+        supportDiagnostics = {
+            probes = 0, skippedNonCollidable = 0, skippedHumanoids = 0,
+            failuresByReason = {},
+        },
         settings = {
             minY = options.minY or -20,
             maxY = options.maxY or 300,
@@ -841,6 +908,93 @@ function Adapter.new(options)
             end
         end
         return nil
+    end
+
+    -- Support queries may see decorations or avatar bodies before real ground.
+    -- Only those non-ground hits are skipped; a solid invalid surface is final.
+    -- Obstruction raycasts intentionally keep their original filtering policy.
+    function self:_probeSupport(expectedPosition, config, options)
+        config, options = config or {}, options or {}
+        local probeUp = options.probeUp or 2
+        local probeLength = options.probeLength or 5
+        local maxAttempts = options.maxAttempts
+        if not isFinite(maxAttempts) or maxAttempts < 1 then maxAttempts = 16 end
+        maxAttempts = math.min(16, math.floor(maxAttempts))
+        local origin = expectedPosition + Vector3.new(0, probeUp, 0)
+        local direction = Vector3.new(0, -probeLength, 0)
+        local excluded, ignored = {}, {}
+        local diagnostic = {
+            expectedY = expectedPosition.Y,
+            probeX = expectedPosition.X, probeY = expectedPosition.Y, probeZ = expectedPosition.Z,
+            minNormalY = config.minNormalY or 0.70,
+            maxHeightError = config.maxSupportGap or 2,
+            attempts = 0, skippedNonCollidable = 0, skippedHumanoids = 0,
+        }
+        local counters = self.supportDiagnostics
+        counters.probes = counters.probes + 1
+        local function finish(hit, reason)
+            diagnostic.reason = reason
+            counters.skippedNonCollidable = counters.skippedNonCollidable + diagnostic.skippedNonCollidable
+            counters.skippedHumanoids = counters.skippedHumanoids + diagnostic.skippedHumanoids
+            if reason then
+                counters.failuresByReason[reason] = (counters.failuresByReason[reason] or 0) + 1
+            end
+            return hit, diagnostic
+        end
+        for attempt = 1, maxAttempts do
+            diagnostic.attempts = attempt
+            local hit = self:_raycast(origin, direction, excluded)
+            if not hit then
+                diagnostic.partName, diagnostic.partClass, diagnostic.partPath = nil, nil, nil
+                diagnostic.hitY, diagnostic.heightDifference, diagnostic.normalY = nil, nil, nil
+                return finish(nil, "NO_HIT")
+            end
+            local part = hit.Instance
+            diagnostic.partName = part and part.Name or nil
+            diagnostic.partClass = part and part.ClassName or nil
+            diagnostic.partPath = nil
+            if part then
+                local pathOk, path = pcall(function() return part:GetFullName() end)
+                if pathOk then diagnostic.partPath = path end
+            end
+            diagnostic.hitY = hit.Position.Y
+            diagnostic.heightDifference = hit.Position.Y - expectedPosition.Y
+            diagnostic.normalY = hit.Normal.Y
+            if not isBasePart(part) then return finish(nil, "INVALID_GROUND_OBJECT") end
+            local humanoidModel = findHumanoidModel(part)
+            local skip = humanoidModel or (not part.CanCollide and part or nil)
+            if skip then
+                if ignored[skip] then
+                    diagnostic.repeatedIgnoredHit = true
+                    return finish(nil, "LIMIT_EXHAUSTED")
+                end
+                ignored[skip] = true
+                excluded[#excluded + 1] = skip
+                diagnostic.lastIgnoredPartName = part.Name
+                diagnostic.lastIgnoredPartClass = part.ClassName
+                if humanoidModel then
+                    diagnostic.skippedHumanoids = diagnostic.skippedHumanoids + 1
+                else
+                    diagnostic.skippedNonCollidable = diagnostic.skippedNonCollidable + 1
+                end
+            elseif hit.Normal.Y < diagnostic.minNormalY then
+                return finish(nil, "TOO_STEEP")
+            elseif math.abs(diagnostic.heightDifference) > diagnostic.maxHeightError then
+                return finish(nil, "HEIGHT_MISMATCH")
+            else
+                return finish(hit, nil)
+            end
+        end
+        return finish(nil, "LIMIT_EXHAUSTED")
+    end
+
+    local function supportFailure(parentReason, diagnostic, sample, samples)
+        local metadata = {}
+        for key, value in pairs(diagnostic) do metadata[key] = value end
+        metadata.detailReason = diagnostic.reason
+        metadata.reason = parentReason
+        metadata.sample, metadata.samples = sample, samples
+        return metadata
     end
 
     -- Probe through non-collidable/decorative hits instead of treating the
@@ -1061,26 +1215,46 @@ function Adapter.new(options)
                     horizontalDistance = horizontalDistance,
                 }
             end
-            -- Every sampled location must have supporting ground near the
-            -- interpolated surface elevation. This rejects bridges over voids.
+            -- Verify endpoints before looking for a traversable gap. A failed
+            -- endpoint must not be hidden by the first missing interior sample.
             local checks = math.max(2, math.ceil(horizontalDistance /
                 math.max(0.5, config.groundContinuityStep or 1.5)))
-            for i = 0, checks do
-                local alpha = i / checks
-                local expected = fromPosition:Lerp(toPosition, alpha)
-                local ground = self:_raycast(expected + Vector3.new(0, 1.5, 0),
-                    Vector3.new(0, -4.5, 0), nil)
-                if not ground or not ground.Instance.CanCollide
-                    or findHumanoidModel(ground.Instance)
-                    or ground.Normal.Y < (config.minNormalY or 0.70)
-                    or math.abs(ground.Position.Y - expected.Y) > (config.maxSupportGap or 2) then
-                    return false, { reason = "UNSUPPORTED_GAP", sample = i, samples = checks }
+            local probeOptions = { probeUp = 1.5, probeLength = 4.5 }
+            local startGround, startDetail = self:_probeSupport(fromPosition, config, probeOptions)
+            if not startGround then
+                return false, supportFailure("WALK_SUPPORT_INVALID", startDetail, 0, checks)
+            end
+            local endGround, endDetail = self:_probeSupport(toPosition, config, probeOptions)
+            if not endGround then
+                return false, supportFailure("WALK_SUPPORT_INVALID", endDetail, checks, checks)
+            end
+            local firstGap = nil
+            for i = 1, checks - 1 do
+                local expected = fromPosition:Lerp(toPosition, i / checks)
+                local ground, detail = self:_probeSupport(expected, config, probeOptions)
+                if not ground then
+                    local genuineGap = detail.reason == "NO_HIT"
+                        or (detail.reason == "HEIGHT_MISMATCH"
+                            and detail.heightDifference < -detail.maxHeightError)
+                    local metadata = supportFailure(
+                        genuineGap and "UNSUPPORTED_GAP" or "WALK_SUPPORT_INVALID", detail, i, checks)
+                    if not genuineGap then return false, metadata end
+                    if not firstGap then firstGap = metadata end
                 end
             end
-            return true, { horizontalDistance = horizontalDistance }
+            if firstGap then return false, firstGap end
+            return true, {
+                horizontalDistance = horizontalDistance,
+                landingPart = endGround.Instance,
+                support = { start = startDetail, destination = endDetail, samples = checks },
+            }
         elseif transitionKind == "JUMP" then
-            if verticalDelta < -(config.maxSupportGap or 2) then return false end
-            if verticalDelta > (config.maxJumpRise or 12) then return false end
+            if verticalDelta < -(config.maxSupportGap or 2) then
+                return false, { reason = "JUMP_DROP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
+            if verticalDelta > (config.maxJumpRise or 12) then
+                return false, { reason = "JUMP_RISE_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            end
             local supportParts = {}
             local fromPart = fromSurface.metadata and fromSurface.metadata.part
             local toPart = toSurface.metadata and toSurface.metadata.part
@@ -1096,15 +1270,16 @@ function Adapter.new(options)
                     rise = verticalDelta,
                 }
             end
-            local landing = self:_raycast(toPosition + Vector3.new(0, 2, 0),
-                Vector3.new(0, -5, 0), nil)
-            if not landing or not landing.Instance.CanCollide
-                or findHumanoidModel(landing.Instance)
-                or landing.Normal.Y < (config.minNormalY or 0.70)
-                or math.abs(landing.Position.Y - toPosition.Y) > (config.maxSupportGap or 2) then
-                return false, { reason = "JUMP_LANDING_INVALID" }
+            local landing, detail = self:_probeSupport(toPosition, config, {
+                probeUp = 2, probeLength = 5,
+            })
+            if not landing then
+                return false, supportFailure("JUMP_LANDING_INVALID", detail)
             end
-            return true, { horizontalDistance = horizontalDistance, rise = verticalDelta }
+            return true, {
+                horizontalDistance = horizontalDistance, rise = verticalDelta,
+                landingPart = landing.Instance, landing = detail,
+            }
         elseif transitionKind == "FALL" then
             if verticalDelta >= 0 then return false end
             if math.abs(verticalDelta) > (config.maxFallDrop or 28) then return false end
@@ -1121,16 +1296,15 @@ function Adapter.new(options)
                     partClass = clearDiagnostic and clearDiagnostic.part and clearDiagnostic.part.ClassName or nil,
                 }
             end
-            local groundOrigin = toPosition + Vector3.new(0, self.settings.groundProbeDepth, 0)
-            local ground = self:_raycast(
-                groundOrigin,
-                Vector3.new(0, -(self.settings.groundProbeDepth + 1), 0),
-                nil
-            )
-            if not ground or ground.Normal.Y < (config.minNormalY or 0.70) then
-                return false
+            -- FALL now uses the same real-ground/height contract as JUMP.
+            local ground, detail = self:_probeSupport(toPosition, config, {
+                probeUp = self.settings.groundProbeDepth,
+                probeLength = self.settings.groundProbeDepth + 1,
+            })
+            if not ground then
+                return false, supportFailure("FALL_LANDING_INVALID", detail)
             end
-            return true, { drop = math.abs(verticalDelta), landingPart = ground.Instance }
+            return true, { drop = math.abs(verticalDelta), landingPart = ground.Instance, landing = detail }
         elseif transitionKind == "CLIMB" then
             return self:hasClimbableLink(fromSurface, toSurface, config)
         end
@@ -1367,6 +1541,7 @@ AdapterModule = Adapter
 end
 
 
+
 -- UI-only helpers for the directly executable Fix42-A graph test.
 -- All objects belong to PlayerGui; clipboard support is optional.
 local function refreshRunnerUI(runner)
@@ -1589,6 +1764,41 @@ end
 
 -- Direct-execution lifecycle. This runner scans and visualizes; it never moves
 -- the avatar, chooses a sprout, activates a tool, or teleports the player.
+local function formatTransitionDiagnostic(example)
+    local function number(value)
+        return type(value) == "number" and string.format("%.2f", value) or "unknown"
+    end
+    local function point(x, y, z)
+        return "(" .. number(x) .. "," .. number(y) .. "," .. number(z) .. ")"
+    end
+    local line = tostring(example.outcome) .. " " .. tostring(example.kind)
+        .. " from=" .. tostring(example.fromPart) .. point(example.fromX, example.fromY, example.fromZ)
+        .. " to=" .. tostring(example.toPart) .. point(example.toX, example.toY, example.toZ)
+        .. " horizontal=" .. number(example.horizontalDistance) .. " rise=" .. number(example.verticalDelta)
+    if example.outcome ~= "ACCEPTED" then
+        line = line .. " reason=" .. tostring(example.reason)
+        if example.detailReason then line = line .. "/" .. example.detailReason end
+    end
+    if example.fallbackFromKind then
+        line = line .. " fallback=" .. example.fallbackFromKind .. "/" .. tostring(example.fallbackReason)
+            .. "/" .. tostring(example.fallbackDetail or "unspecified")
+            .. " sample=" .. tostring(example.fallbackSample) .. "/" .. tostring(example.fallbackSamples)
+    end
+    if example.probeX ~= nil then
+        line = line .. " probe=" .. point(example.probeX, example.probeY, example.probeZ)
+            .. " hit=" .. tostring(example.partName or "none")
+            .. " class=" .. tostring(example.partClass or "none")
+            .. " hitY=" .. number(example.hitY) .. " expectedY=" .. number(example.expectedY)
+            .. " heightError=" .. number(example.heightDifference) .. " normalY=" .. number(example.normalY)
+            .. " skippedDecor=" .. tostring(example.skippedNonCollidable or 0)
+            .. " skippedHumanoids=" .. tostring(example.skippedHumanoids or 0)
+    end
+    if example.sample ~= nil then
+        line = line .. " supportSample=" .. example.sample .. "/" .. tostring(example.samples)
+    end
+    return line
+end
+
 local function describeRunnerError(value)
     local message = tostring(value)
     if type(debug) == "table" and type(debug.traceback) == "function" then
@@ -1605,7 +1815,7 @@ if type(getgenv) == "function" then
 end
 local runnerKey = "__SproutFinderFix42A"
 local runner = {
-    version = "Fix42-A v2.1",
+    version = "Fix42-A v2.2",
     state = "LOADING", running = false, closed = false, generation = 0,
     logs = {}, connections = {}, adapter = nil, lastResult = nil,
     settings = {
@@ -1754,10 +1964,12 @@ function runner:start()
             and runnerEnvironment[runnerKey] == self
     end
     self.running = true
+    self.scanCount = (self.scanCount or 0) + 1
+    local scanId = self.scanCount
     self.lastResult, self.lastError = nil, nil
     self:_clearVisualization()
     self:setStatus("WAITING_CHARACTER", "Waiting for your character...")
-    self:log("INFO", "Starting graph scan; radius=" .. self.settings.radius .. " studs, cell=" .. self.settings.cellSize)
+    self:log("INFO", "Starting graph scan #" .. scanId .. "; radius=" .. self.settings.radius .. " studs, cell=" .. self.settings.cellSize)
 
     task.spawn(function()
         local world = nil
@@ -1778,6 +1990,7 @@ function runner:start()
             until false
 
             local center = root.Position
+            self:log("INFO", string.format("Scan #%d center=(%.2f,%.2f,%.2f)", scanId, center.X, center.Y, center.Z))
             local settings = self.settings
             local config = {
                 minX = center.X - settings.radius, maxX = center.X + settings.radius,
@@ -1834,6 +2047,8 @@ function runner:start()
             local elapsed = os.clock() - startedAt
             self.lastResult = {
                 graph = graph, status = status, valid = valid,
+                scanId = scanId, origin = { x = center.X, y = center.Y, z = center.Z },
+                supportDiagnostics = world.supportDiagnostics,
                 graphConfig = builder.config, elapsed = elapsed,
                 nodeCount = nodeCount, edgeCount = edgeCount,
             }
@@ -1847,6 +2062,23 @@ function runner:start()
                 .. "; adapter errors=" .. status.stats.adapterErrors)
             for reason, count in pairs(status.stats.rejectedTransitionsByReason) do
                 self:log("INFO", "Rejected " .. tostring(reason) .. "=" .. count)
+            end
+            for detail, count in pairs(status.stats.rejectedTransitionsByDetail or {}) do
+                self:log("INFO", "Rejected detail " .. detail .. "=" .. count)
+            end
+            self:log("INFO", "WALK/SLOPE gap candidates reconsidered as JUMP=" .. (status.stats.transitionFallbacks or 0))
+            local support = world.supportDiagnostics or {}
+            self:log("INFO", "Support probes=" .. (support.probes or 0)
+                .. "; skipped noncollidable hits=" .. (support.skippedNonCollidable or 0)
+                .. "; skipped humanoid hits=" .. (support.skippedHumanoids or 0))
+            for detail, count in pairs(support.failuresByReason or {}) do
+                self:log("INFO", "Support probe failures " .. detail .. "=" .. count
+                    .. " (includes gap checks before JUMP)")
+            end
+            local examples = status.stats.transitionDiagnostics or {}
+            self:log("INFO", "Transition examples=" .. #examples .. " (up to 2 per outcome/reason; 24 total)")
+            for _, example in ipairs(examples) do
+                self:log("INFO", formatTransitionDiagnostic(example))
             end
             if nodeCount > 0 then
                 self:setStatus("VISUALIZING", "Drawing the graph preview...")
