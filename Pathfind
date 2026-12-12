@@ -1,4 +1,4 @@
--- SproutFinder Fix42-A v2.4 - character-aware jump model and validated climb geometry.
+-- SproutFinder Fix42-A v2.5 - supported ledge approaches and gravity-based FALL checks.
 -- Execute this entire file once in the Roblox client after joining the game.
 -- Starts its own console and local graph scan. No loader or external modules.
 -- Scope: graph discovery/visualization only. Movement and harvesting are later milestones.
@@ -12,8 +12,8 @@ do
 
     PURPOSE
       Builds a surface-aware graph from a supplied world adapter. The graph
-      represents sampled 3D surfaces and only adds transitions that the adapter
-      confirms are physically traversable.
+      represents sampled 3D surfaces and only adds transitions that pass the
+      adapter's geometry and nominal movement model. Execution is validated later.
 
     IMPORTANT
       This module deliberately contains no Roblox/Luau syntax. A Roblox-side
@@ -50,7 +50,7 @@ do
 ]]
 
 local Fix42A = {}
-Fix42A.VERSION = "42-A.2.4"
+Fix42A.VERSION = "42-A.2.5"
 
 local DEFAULTS = {
     minX = -128,
@@ -77,6 +77,14 @@ local DEFAULTS = {
     jumpMaxSamples = 160,
     maxFallDrop = 28,
     maxFallHorizontal = 12,
+    fallHorizontalSpeedFactor = 0.85,
+    maxFallFlightSeconds = 2,
+    fallMaxTimeStep = 1 / 30,
+    fallClearanceStep = 2,
+    fallMaxSamples = 160,
+    fallExitStep = 0.5,
+    fallExitMaxSamples = 32,
+    fallExitRefinements = 6,
     maxNeighborHorizontal = 12,
     maxVerticalDifference = 32,
     maxClimbVerticalDifference = 64,
@@ -461,15 +469,24 @@ function Fix42A:_recordTransitionDiagnostic(outcome, fromNode, toNode, kind, met
         sample[keyName] = metadata[keyName]
     end
     for _, keyName in ipairs({"apexRise", "allowedApexRise", "horizontalSpeed", "maxHorizontalSpeed",
-        "flightTime", "trajectorySample", "trajectorySamples", "trajectoryTime", "pathX", "pathY", "pathZ"}) do
+        "flightTime", "drop", "stage", "trajectorySample", "trajectorySamples", "trajectoryTime", "pathX", "pathY", "pathZ"}) do
         sample[keyName] = metadata[keyName]
     end
     if type(metadata.trajectory) == "table" then
         local trajectory = metadata.trajectory
         sample.trajectoryModel, sample.jumpMode = trajectory.model, trajectory.mode
         for _, keyName in ipairs({"launchSpeed", "gravity", "flightTime", "horizontalSpeed",
-            "maxHorizontalSpeed", "apexRise", "sampleCount"}) do
+            "maxHorizontalSpeed", "apexRise", "drop", "sampleCount"}) do
             sample[keyName] = trajectory[keyName]
+        end
+    end
+    if type(metadata.connector) == "table" then
+        local connector = metadata.connector
+        sample.approachDistance = connector.approachDistance
+        sample.ledgeBracketWidth = connector.ledgeBracketWidth
+        if type(connector.takeoff) == "table" then
+            sample.ledgeX, sample.ledgeY, sample.ledgeZ =
+                connector.takeoff.x, connector.takeoff.y, connector.takeoff.z
         end
     end
     if metadata.climbablePart then sample.climbPartName = metadata.climbablePart.Name end
@@ -1053,6 +1070,255 @@ function JumpModel.sampleAlphas(plan, config)
 end
 -- END JUMP MODEL
 
+-- BEGIN FALL MODEL
+-- Character-aware nominal FALL model. No movement commands or world queries.
+-- Assumes zero vertical speed after a separately validated ledge exit.
+local FallModel = {}
+
+local FALL_MODEL_NAME = "nominal-ledge-fall"
+local FALL_MODEL_DEFAULTS = {
+    maxFallDrop = 28,
+    maxFallHorizontal = 12,
+    fallHorizontalSpeedFactor = 0.85,
+    maxFallFlightSeconds = 2,
+    fallMaxTimeStep = 1 / 30,
+    fallClearanceStep = 2,
+    fallMaxSamples = 160,
+}
+
+local function fallModelFinite(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+local function fallModelFailure(reason, detail, field)
+    return { reason = reason, detailReason = detail, field = field, model = FALL_MODEL_NAME }
+end
+
+local function fallModelSettings(config, base)
+    if config ~= nil and type(config) ~= "table" then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "EXPECTED_TABLE", "config")
+    end
+    local settings = {}
+    for key, default in pairs(FALL_MODEL_DEFAULTS) do
+        local value = type(base) == "table" and base[key] or nil
+        if value == nil then value = default end
+        if config and config[key] ~= nil then value = config[key] end
+        if not fallModelFinite(value) then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NONFINITE_SETTING", key)
+        end
+        settings[key] = value
+    end
+    for _, key in ipairs({ "maxFallDrop", "maxFallHorizontal" }) do
+        if settings[key] < 0 then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NEGATIVE_SETTING", key)
+        end
+    end
+    for _, key in ipairs({ "maxFallFlightSeconds", "fallMaxTimeStep", "fallClearanceStep" }) do
+        if settings[key] <= 0 then
+            return nil, fallModelFailure("FALL_CONFIG_INVALID", "NONPOSITIVE_SETTING", key)
+        end
+    end
+    if settings.fallHorizontalSpeedFactor <= 0 or settings.fallHorizontalSpeedFactor > 1 then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "SPEED_FACTOR_OUT_OF_RANGE", "fallHorizontalSpeedFactor")
+    end
+    if settings.fallMaxSamples < 2 or settings.fallMaxSamples > 4096
+        or settings.fallMaxSamples ~= math.floor(settings.fallMaxSamples) then
+        return nil, fallModelFailure("FALL_CONFIG_INVALID", "SAMPLE_LIMIT_OUT_OF_RANGE", "fallMaxSamples")
+    end
+    return settings
+end
+
+function FallModel.profile(capabilities, config)
+    local settings, settingsError = fallModelSettings(config)
+    if not settings then return nil, settingsError end
+    if type(capabilities) ~= "table" then
+        return nil, fallModelFailure("FALL_CAPABILITY_UNKNOWN", "MISSING_SNAPSHOT", "characterCapabilities")
+    end
+    -- Falling does not consume the active jump setting or require Jumping enabled.
+    for _, field in ipairs({ "gravity", "walkSpeed" }) do
+        local value = capabilities[field]
+        if value == nil then
+            return nil, fallModelFailure("FALL_CAPABILITY_UNKNOWN", "MISSING_VALUE", field)
+        end
+        if not fallModelFinite(value) then
+            return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONFINITE_VALUE", field)
+        end
+    end
+    if capabilities.gravity <= 0 then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONPOSITIVE_GRAVITY", "gravity")
+    end
+    if capabilities.walkSpeed < 0 then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NEGATIVE_WALK_SPEED", "walkSpeed")
+    end
+    local maxHorizontalSpeed = capabilities.walkSpeed * settings.fallHorizontalSpeedFactor
+    if not fallModelFinite(maxHorizontalSpeed) then
+        return nil, fallModelFailure("FALL_CAPABILITY_INVALID", "NONFINITE_SPEED_LIMIT", "walkSpeed")
+    end
+    return {
+        model = FALL_MODEL_NAME, mode = "FALL",
+        gravity = capabilities.gravity,
+        walkSpeed = capabilities.walkSpeed,
+        maxHorizontalSpeed = maxHorizontalSpeed,
+        initialVerticalSpeed = 0, launchSpeed = 0,
+        launchAssumption = "zero vertical speed at a validated ledge exit under constant gravity",
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+function FallModel.plan(takeoff, destination, profile, config)
+    if type(profile) ~= "table" or profile.model ~= FALL_MODEL_NAME
+        or not fallModelFinite(profile.gravity) or profile.gravity <= 0
+        or not fallModelFinite(profile.walkSpeed) or profile.walkSpeed < 0 then
+        return nil, fallModelFailure("FALL_PROFILE_INVALID", "INVALID_PROFILE")
+    end
+    local settings, settingsError = fallModelSettings(config, profile.settings)
+    if not settings then return nil, settingsError end
+    if type(takeoff) ~= "table" or type(destination) ~= "table" then
+        return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "MISSING_ENDPOINT")
+    end
+    for _, key in ipairs({ "x", "y", "z" }) do
+        if not fallModelFinite(takeoff[key]) or not fallModelFinite(destination[key]) then
+            return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "NONFINITE_COORDINATE", key)
+        end
+    end
+    local dx = destination.x - takeoff.x
+    local dy = destination.y - takeoff.y
+    local dz = destination.z - takeoff.z
+    local horizontal = math.sqrt(dx * dx + dz * dz)
+    if not fallModelFinite(dx) or not fallModelFinite(dy) or not fallModelFinite(dz)
+        or not fallModelFinite(horizontal) then
+        return nil, fallModelFailure("FALL_ENDPOINT_INVALID", "NONFINITE_DISPLACEMENT")
+    end
+    local drop = -dy
+    local function rejection(reason, details)
+        details = details or {}
+        details.reason = reason
+        details.model = FALL_MODEL_NAME
+        details.horizontalDistance = horizontal
+        details.verticalDelta = dy
+        details.drop = drop
+        return nil, details
+    end
+    if drop <= 0 then return rejection("FALL_NOT_DOWNWARD") end
+    if drop > settings.maxFallDrop then
+        return rejection("FALL_DROP_EXCEEDED", { maxFallDrop = settings.maxFallDrop })
+    end
+    if horizontal > settings.maxFallHorizontal then
+        return rejection("FALL_DISTANCE_EXCEEDED", { maxFallHorizontal = settings.maxFallHorizontal })
+    end
+
+    -- y(t)=y0-g*t^2/2. The only positive landing time has zero vertical launch.
+    local flightTime = math.sqrt((2 * drop) / profile.gravity)
+    if not fallModelFinite(flightTime) or flightTime <= 0 then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "INVALID_FLIGHT_TIME" })
+    end
+    if flightTime > settings.maxFallFlightSeconds then
+        return rejection("FALL_FLIGHT_TIME_EXCEEDED", {
+            flightTime = flightTime, maxFlightSeconds = settings.maxFallFlightSeconds,
+        })
+    end
+    local horizontalSpeed = horizontal / flightTime
+    local maxHorizontalSpeed = profile.walkSpeed * settings.fallHorizontalSpeedFactor
+    if not fallModelFinite(horizontalSpeed) or not fallModelFinite(maxHorizontalSpeed) then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "NONFINITE_HORIZONTAL_SPEED" })
+    end
+    if horizontalSpeed > maxHorizontalSpeed then
+        return rejection("FALL_HORIZONTAL_UNREACHABLE", {
+            horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+            flightTime = flightTime,
+        })
+    end
+    local landingDownSpeed = profile.gravity * flightTime
+    local maxTrajectorySpeed = math.sqrt(horizontalSpeed * horizontalSpeed
+        + landingDownSpeed * landingDownSpeed)
+    if not fallModelFinite(landingDownSpeed) or not fallModelFinite(maxTrajectorySpeed) then
+        return rejection("FALL_TRAJECTORY_INVALID", { detailReason = "NONFINITE_TRAJECTORY_SPEED" })
+    end
+    return {
+        model = FALL_MODEL_NAME, mode = "FALL",
+        fromX = takeoff.x, fromY = takeoff.y, fromZ = takeoff.z,
+        toX = destination.x, toY = destination.y, toZ = destination.z,
+        deltaX = dx, deltaY = dy, deltaZ = dz,
+        drop = drop, horizontalDistance = horizontal,
+        gravity = profile.gravity,
+        initialVerticalSpeed = 0, launchSpeed = 0,
+        flightTime = flightTime,
+        horizontalSpeed = horizontalSpeed, maxHorizontalSpeed = maxHorizontalSpeed,
+        landingVerticalSpeed = -landingDownSpeed,
+        maxTrajectorySpeed = maxTrajectorySpeed,
+        fallHorizontalSpeedFactor = settings.fallHorizontalSpeedFactor,
+        launchAssumption = profile.launchAssumption
+            or "zero vertical speed at a validated ledge exit under constant gravity",
+        physicalCalibrationPending = true,
+        settings = settings,
+    }
+end
+
+local function fallModelValidTrajectory(plan)
+    if type(plan) ~= "table" or plan.model ~= FALL_MODEL_NAME
+        or not fallModelFinite(plan.drop) or plan.drop <= 0
+        or not fallModelFinite(plan.gravity) or plan.gravity <= 0
+        or not fallModelFinite(plan.flightTime) or plan.flightTime <= 0 then
+        return false
+    end
+    for _, key in ipairs({ "fromX", "fromY", "fromZ", "toX", "toY", "toZ",
+        "deltaX", "deltaY", "deltaZ" }) do
+        if not fallModelFinite(plan[key]) then return false end
+    end
+    return true
+end
+
+function FallModel.point(plan, alpha)
+    if not fallModelValidTrajectory(plan)
+        or not fallModelFinite(alpha) or alpha < 0 or alpha > 1 then
+        return nil, nil, nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "INVALID_SAMPLE")
+    end
+    if alpha == 0 then return plan.fromX, plan.fromY, plan.fromZ end
+    if alpha == 1 then return plan.toX, plan.toY, plan.toZ end
+    -- Since t=alpha*T and g*T^2/2=drop, this is the same time-based fall curve.
+    -- Using drop here also avoids an unnecessarily large intermediate product.
+    local x = plan.fromX + plan.deltaX * alpha
+    local y = plan.fromY - plan.drop * alpha * alpha
+    local z = plan.fromZ + plan.deltaZ * alpha
+    if not fallModelFinite(x) or not fallModelFinite(y) or not fallModelFinite(z) then
+        return nil, nil, nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "NONFINITE_SAMPLE")
+    end
+    return x, y, z
+end
+
+function FallModel.sampleAlphas(plan, config)
+    if not fallModelValidTrajectory(plan)
+        or not fallModelFinite(plan.maxTrajectorySpeed) or plan.maxTrajectorySpeed < 0 then
+        return nil, fallModelFailure("FALL_TRAJECTORY_INVALID", "INVALID_SAMPLING_PLAN")
+    end
+    local settings, settingsError = fallModelSettings(config, plan.settings)
+    if not settings then return nil, settingsError end
+    if plan.flightTime > settings.maxFallFlightSeconds then
+        return nil, {
+            reason = "FALL_FLIGHT_TIME_EXCEEDED", model = FALL_MODEL_NAME,
+            flightTime = plan.flightTime, maxFlightSeconds = settings.maxFallFlightSeconds,
+        }
+    end
+    -- Velocity magnitude increases throughout this zero-vertical-launch fall,
+    -- so its landing value is a conservative bound for every sample interval.
+    local temporalSegments = plan.flightTime / settings.fallMaxTimeStep
+    local spatialSegments = plan.flightTime * plan.maxTrajectorySpeed / settings.fallClearanceStep
+    local requiredSegments = math.max(1, temporalSegments, spatialSegments)
+    if not fallModelFinite(requiredSegments) or requiredSegments > settings.fallMaxSamples - 1 then
+        return nil, {
+            reason = "FALL_SAMPLING_BUDGET_EXCEEDED", model = FALL_MODEL_NAME,
+            requiredSegments = requiredSegments, maxSamples = settings.fallMaxSamples,
+        }
+    end
+    local segments = math.ceil(requiredSegments)
+    local alphas = {}
+    for index = 0, segments do alphas[#alphas + 1] = index / segments end
+    return alphas
+end
+-- END FALL MODEL
+
 local AdapterModule
 do
 --[[
@@ -1074,8 +1340,9 @@ do
 ]]
 
 local Adapter = {}
-Adapter.VERSION = "42-A.Adapter.2.4"
+Adapter.VERSION = "42-A.Adapter.2.5"
 Adapter.JumpModel = JumpModel
+Adapter.FallModel = FallModel
 
 local function isFinite(value)
     return type(value) == "number"
@@ -1468,32 +1735,34 @@ function Adapter.new(options)
         return found
     end
 
-    -- JUMP obstacle rays keep both support parts queryable. Decorations must
+    -- JUMP/FALL obstacle rays keep both support parts queryable. Decorations must
     -- not conceal a solid platform underside or wall farther along the ray.
-    function self:_raycastSolid(origin, direction)
+    function self:_raycastSolid(origin, direction, kind)
+        kind = kind == "FALL" and "FALL" or "JUMP"
         local excluded, ignored = {}, {}
         for attempt = 1, 16 do
             local hit = self:_raycast(origin, direction, excluded)
             if not hit then return nil end
             local part = hit.Instance
             if not isBasePart(part) then
-                return nil, { reason = "JUMP_OBSTACLE_QUERY_INVALID", detailReason = "INVALID_HIT_OBJECT" }
+                return nil, { reason = kind .. "_OBSTACLE_QUERY_INVALID", detailReason = "INVALID_HIT_OBJECT" }
             end
             if part.CanCollide then return hit end
             if ignored[part] then
-                return nil, { reason = "JUMP_OBSTACLE_QUERY_EXHAUSTED", detailReason = "REPEATED_IGNORED_HIT" }
+                return nil, { reason = kind .. "_OBSTACLE_QUERY_EXHAUSTED", detailReason = "REPEATED_IGNORED_HIT" }
             end
             ignored[part] = true
             excluded[#excluded + 1] = part
         end
-        return nil, { reason = "JUMP_OBSTACLE_QUERY_EXHAUSTED", detailReason = "FILTER_LIMIT" }
+        return nil, { reason = kind .. "_OBSTACLE_QUERY_EXHAUSTED", detailReason = "FILTER_LIMIT" }
     end
 
-    function self:_jumpClear(fromPosition, toPosition, trajectory, config, supportParts)
+    function self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, kind)
+        local model = kind == "FALL" and FallModel or JumpModel
         if type(trajectory) ~= "table" then
-            return false, { reason = "JUMP_PLAN_REQUIRED" }
+            return false, { reason = kind .. "_PLAN_REQUIRED" }
         end
-        local alphas, samplingError = JumpModel.sampleAlphas(trajectory, config)
+        local alphas, samplingError = model.sampleAlphas(trajectory, config)
         if not alphas then return false, samplingError end
         trajectory.sampleCount = #alphas
         local width, height = self.settings.bodyWidth, self.settings.bodyHeight
@@ -1510,11 +1779,14 @@ function Adapter.new(options)
             Vector3.new(-width * 0.42, height * 0.55, width * 0.42),
             Vector3.new(-width * 0.42, height * 0.55, -width * 0.42),
         }
+        -- This low center ray prevents a thin support floor from passing below
+        -- torso-height rays during descent. It is still a sampled body model.
+        if kind == "FALL" then offsets[#offsets + 1] = Vector3.new(0, 0.15, 0) end
         local previousPoint
         for index, alpha in ipairs(alphas) do
-            local x, y, z, pointError = JumpModel.point(trajectory, alpha)
+            local x, y, z, pointError = model.point(trajectory, alpha)
             if not isFinite(x) or not isFinite(y) or not isFinite(z) then
-                return false, pointError or { reason = "JUMP_TRAJECTORY_INVALID" }
+                return false, pointError or { reason = kind .. "_TRAJECTORY_INVALID" }
             end
             local point = Vector3.new(x, y, z)
             if previousPoint then
@@ -1522,7 +1794,7 @@ function Adapter.new(options)
                     local rayStart = previousPoint + offset
                     local rayDirection = point + offset - rayStart
                     if rayDirection.Magnitude > 0 then
-                        local obstruction, queryError = self:_raycastSolid(rayStart, rayDirection)
+                        local obstruction, queryError = self:_raycastSolid(rayStart, rayDirection, kind)
                         if queryError then return false, queryError end
                         if obstruction then
                             return false, {
@@ -1560,9 +1832,19 @@ function Adapter.new(options)
         return true
     end
 
+    function self:_jumpClear(fromPosition, toPosition, trajectory, config, supportParts)
+        return self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, "JUMP")
+    end
+
+    function self:_fallClear(fromPosition, toPosition, trajectory, config, supportParts)
+        return self:_trajectoryClear(fromPosition, toPosition, trajectory, config, supportParts, "FALL")
+    end
+
     function self:_segmentClear(fromPosition, toPosition, kind, supportParts, trajectory, config)
         if kind == "JUMP" then
             return self:_jumpClear(fromPosition, toPosition, trajectory, config or {}, supportParts)
+        elseif kind == "FALL" then
+            return self:_fallClear(fromPosition, toPosition, trajectory, config or {}, supportParts)
         end
         local delta = toPosition - fromPosition
         local horizontal = Vector3.new(delta.X, 0, delta.Z)
@@ -1629,6 +1911,255 @@ function Adapter.new(options)
             previousPoint = point
         end
         return true
+    end
+
+    -- Keep all solid geometry queryable along the supported approach, including
+    -- source/landing shapes omitted from coarse overlap boxes for wedge accuracy.
+    function self:_fallApproachClear(fromPosition, toPosition, config, supportParts)
+        local clear, detail = self:_segmentClear(fromPosition, toPosition, "WALK", supportParts)
+        if not clear then return false, detail end
+        local width, height = self.settings.bodyWidth, self.settings.bodyHeight
+        local offsets = {
+            Vector3.new(0, 0.15, 0),
+            Vector3.new(0, height * 0.25, 0),
+            Vector3.new(0, height * 0.65, 0),
+            Vector3.new(0, height * 0.95, 0),
+            Vector3.new(width * 0.42, height * 0.55, 0),
+            Vector3.new(-width * 0.42, height * 0.55, 0),
+            Vector3.new(0, height * 0.55, width * 0.42),
+            Vector3.new(0, height * 0.55, -width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(width * 0.42, height * 0.55, -width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, width * 0.42),
+            Vector3.new(-width * 0.42, height * 0.55, -width * 0.42),
+        }
+        local direction = toPosition - fromPosition
+        if direction.Magnitude > 0 then
+            for _, offset in ipairs(offsets) do
+                local obstruction, queryError = self:_raycastSolid(fromPosition + offset, direction, "FALL")
+                if queryError then return false, queryError end
+                if obstruction then
+                    return false, { reason = "RAYCAST_BLOCKED", part = obstruction.Instance }
+                end
+            end
+        end
+        return true
+    end
+
+    -- A FALL edge first walks to a verified ledge on the source-to-target line.
+    -- The last supported point is its takeoff; the gap witness is not a waypoint.
+    -- This bounded search does not discover sideways or out-and-back routes.
+    function self:_findFallExit(fromSurface, toSurface, config)
+        local function reject(reason, diagnostic, stage)
+            local metadata = {}
+            if type(diagnostic) == "table" then
+                for key, value in pairs(diagnostic) do metadata[key] = value end
+                metadata.detailReason = diagnostic.detailReason or diagnostic.reason
+            end
+            metadata.reason = reason
+            if stage then metadata.stage = stage end
+            return nil, metadata
+        end
+        local function plain(position)
+            return { x = position.X, y = position.Y, z = position.Z }
+        end
+        local function finitePoint(point)
+            return type(point) == "table" and isFinite(point.x)
+                and isFinite(point.y) and isFinite(point.z)
+        end
+        local function finiteVector(position)
+            return position ~= nil and isFinite(position.X)
+                and isFinite(position.Y) and isFinite(position.Z)
+        end
+        if config == nil then config = {} end
+        if type(config) ~= "table" then
+            return reject("FALL_CONFIG_INVALID", { field = "config" })
+        end
+        if not finitePoint(fromSurface) or not finitePoint(toSurface) then
+            return reject("FALL_POSITION_INVALID")
+        end
+        local defaults = {
+            maxFallDrop = 28, maxFallHorizontal = 12,
+            fallExitStep = 0.5, fallExitMaxSamples = 32,
+            fallExitRefinements = 6, maxSupportGap = 2, minNormalY = 0.70,
+        }
+        local values = {}
+        for key, default in pairs(defaults) do
+            local value = config[key]
+            if value == nil then value = default end
+            if not isFinite(value) then
+                return reject("FALL_CONFIG_INVALID", { field = key })
+            end
+            values[key] = value
+        end
+        for _, key in ipairs({ "maxFallDrop", "maxFallHorizontal", "fallExitStep" }) do
+            if values[key] <= 0 then
+                return reject("FALL_CONFIG_INVALID", { field = key })
+            end
+        end
+        -- Hard limits keep direct adapter calls bounded even with bad overrides.
+        if values.fallExitStep > 1 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitStep", maxValue = 1 })
+        end
+        if values.fallExitMaxSamples % 1 ~= 0 or values.fallExitMaxSamples < 1
+            or values.fallExitMaxSamples > 128 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitMaxSamples", maxValue = 128 })
+        end
+        if values.fallExitRefinements % 1 ~= 0 or values.fallExitRefinements < 0
+            or values.fallExitRefinements > 12 then
+            return reject("FALL_CONFIG_INVALID", { field = "fallExitRefinements", maxValue = 12 })
+        end
+        if values.maxSupportGap < 0 then
+            return reject("FALL_CONFIG_INVALID", { field = "maxSupportGap" })
+        end
+        if values.minNormalY < -1 or values.minNormalY > 1 then
+            return reject("FALL_CONFIG_INVALID", { field = "minNormalY" })
+        end
+        local dx, dz = toSurface.x - fromSurface.x, toSurface.z - fromSurface.z
+        local dy = toSurface.y - fromSurface.y
+        local horizontal = math.sqrt(dx * dx + dz * dz)
+        if not isFinite(horizontal) or not isFinite(dy) then
+            return reject("FALL_POSITION_INVALID")
+        end
+        if dy >= 0 then return reject("FALL_NOT_DOWNWARD") end
+        if -dy > values.maxFallDrop then
+            return reject("FALL_DROP_EXCEEDED", { drop = -dy, maxFallDrop = values.maxFallDrop })
+        end
+        if horizontal > values.maxFallHorizontal then
+            return reject("FALL_DISTANCE_EXCEEDED", {
+                horizontalDistance = horizontal, maxFallHorizontal = values.maxFallHorizontal,
+            })
+        end
+        if horizontal <= 1e-4 then return reject("FALL_NO_EXIT_DIRECTION") end
+        local searchSamples = math.ceil(horizontal / values.fallExitStep)
+        if not isFinite(searchSamples) or searchSamples > values.fallExitMaxSamples then
+            return reject("FALL_EXIT_SEARCH_BUDGET_EXCEEDED", {
+                requiredSamples = searchSamples, maxSamples = values.fallExitMaxSamples,
+            })
+        end
+        if type(self._fallApproachClear) ~= "function" then
+            return reject("FALL_APPROACH_VALIDATOR_UNAVAILABLE")
+        end
+        local source = Vector3.new(fromSurface.x, fromSurface.y, fromSurface.z)
+        local destination = Vector3.new(toSurface.x, toSurface.y, toSurface.z)
+        local probeOptions = { probeUp = 2, probeLength = 5 }
+        local sourceHit, sourceSupport = self:_probeSupport(source, config, probeOptions)
+        if not sourceHit then
+            return reject("FALL_SOURCE_SUPPORT_INVALID", sourceSupport, "source")
+        end
+        if not finiteVector(sourceHit.Position) then
+            return reject("FALL_POSITION_INVALID", nil, "sourceSupport")
+        end
+        local landingHit, landingSupport = self:_probeSupport(destination, config, probeOptions)
+        if not landingHit then
+            return reject("FALL_LANDING_INVALID", landingSupport, "landing")
+        end
+        if not finiteVector(landingHit.Position) then
+            return reject("FALL_POSITION_INVALID", nil, "landingSupport")
+        end
+        local approach = { plain(source) }
+        local approachDistance = 0
+        local lastPoint, lastPart = source, sourceHit.Instance
+        local lastSupport = sourceSupport
+        local supportProbes = 2
+        local function appendSupported(position, part, diagnostic)
+            if not finiteVector(position) then
+                return false, { reason = "FALL_POSITION_INVALID", stage = "approach" }
+            end
+            local distance = (position - lastPoint).Magnitude
+            if not isFinite(distance) then
+                return false, { reason = "FALL_POSITION_INVALID", stage = "approach" }
+            end
+            if distance > 1e-7 then
+                local supportParts = {}
+                if lastPart then supportParts[#supportParts + 1] = lastPart end
+                if part and part ~= lastPart then supportParts[#supportParts + 1] = part end
+                local clear, detail = self:_fallApproachClear(lastPoint, position, config, supportParts)
+                if clear ~= true then
+                    local _, metadata = reject("FALL_APPROACH_BLOCKED", detail, "approach")
+                    return false, metadata
+                end
+                approachDistance = approachDistance + distance
+                approach[#approach + 1] = plain(position)
+            end
+            lastPoint, lastPart, lastSupport = position, part, diagnostic
+            return true
+        end
+        -- A stale node-height correction is explicit and clearance-validated.
+        local settled, settleFailure = appendSupported(sourceHit.Position, sourceHit.Instance, sourceSupport)
+        if not settled then return nil, settleFailure end
+        local directionX, directionZ = dx / horizontal, dz / horizontal
+        local lastDistance = 0
+        local function expectedAt(distance)
+            return Vector3.new(source.X + directionX * distance, lastPoint.Y,
+                source.Z + directionZ * distance)
+        end
+        local function isGap(diagnostic)
+            if type(diagnostic) ~= "table" then return false end
+            if diagnostic.reason == "NO_HIT" then return true end
+            return diagnostic.reason == "HEIGHT_MISMATCH"
+                and isFinite(diagnostic.heightDifference)
+                and isFinite(diagnostic.maxHeightError)
+                and diagnostic.heightDifference < -diagnostic.maxHeightError
+        end
+        local function probe(position)
+            supportProbes = supportProbes + 1
+            return self:_probeSupport(position, config, probeOptions)
+        end
+        for sample = 1, searchSamples do
+            local distance = math.min(horizontal, sample * values.fallExitStep)
+            local hit, diagnostic = probe(expectedAt(distance))
+            if hit then
+                local appended, failure = appendSupported(hit.Position, hit.Instance, diagnostic)
+                if not appended then return nil, failure end
+                lastDistance = distance
+            elseif not isGap(diagnostic) then
+                return reject("FALL_APPROACH_SUPPORT_INVALID", diagnostic, "approach")
+            else
+                local lowDistance, highDistance = lastDistance, distance
+                for refinement = 1, values.fallExitRefinements do
+                    local middle = (lowDistance + highDistance) * 0.5
+                    local middleHit, middleDetail = probe(expectedAt(middle))
+                    if middleHit then
+                        local appended, failure = appendSupported(
+                            middleHit.Position, middleHit.Instance, middleDetail)
+                        if not appended then return nil, failure end
+                        lowDistance = middle
+                    elseif isGap(middleDetail) then
+                        highDistance = middle
+                    else
+                        return reject("FALL_EXIT_SUPPORT_INVALID", middleDetail, "exitRefinement")
+                    end
+                end
+                -- Refinement can change supported height. Reconfirm the upper
+                -- bracket relative to the final takeoff rather than a stale Y.
+                local exitProbe = expectedAt(highDistance)
+                local exitHit, exitDetail = probe(exitProbe)
+                if exitHit then
+                    return reject("FALL_EXIT_UNCONFIRMED", exitDetail, "exitConfirmation")
+                end
+                if not isGap(exitDetail) then
+                    return reject("FALL_EXIT_SUPPORT_INVALID", exitDetail, "exitConfirmation")
+                end
+                return {
+                    source = plain(source), destination = plain(destination),
+                    takeoff = plain(lastPoint), landing = plain(landingHit.Position),
+                    sourcePart = sourceHit.Instance, takeoffPart = lastPart,
+                    landingPart = landingHit.Instance,
+                    sourceSupport = sourceSupport, takeoffSupport = lastSupport,
+                    landingSupport = landingSupport,
+                    approach = approach, approachDistance = approachDistance,
+                    exitProbe = plain(exitProbe), exitSupport = exitDetail,
+                    ledgeBracketWidth = highDistance - lowDistance,
+                    exitSearchSamples = sample, exitRefinements = values.fallExitRefinements,
+                    supportProbes = supportProbes,
+                }
+            end
+        end
+        return reject("FALL_NO_LEDGE", {
+            horizontalDistance = horizontal, exitSearchSamples = searchSamples,
+            supportProbes = supportProbes,
+        })
     end
 
     function self:canTraverse(fromSurface, toSurface, transitionKind, config)
@@ -1736,37 +2267,49 @@ function Adapter.new(options)
                 trajectory = trajectory, executionValidated = false,
             }
         elseif transitionKind == "FALL" then
-            if verticalDelta >= 0 then
-                return false, { reason = "FALL_NOT_DOWNWARD", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            local profile, profileError = FallModel.profile(self.characterCapabilities, config)
+            if not profile then return false, profileError end
+            local connector, connectorError = self:_findFallExit(fromSurface, toSurface, config)
+            if not connector then
+                if connectorError and connectorError.part then
+                    connectorError.partName = connectorError.part.Name
+                    connectorError.partClass = connectorError.part.ClassName
+                end
+                return false, connectorError
             end
-            if math.abs(verticalDelta) > (config.maxFallDrop or 28) then
-                return false, { reason = "FALL_DROP_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            if connector.approachDistance > 1e-7 and profile.walkSpeed <= 0 then
+                return false, { reason = "FALL_APPROACH_UNREACHABLE", connector = connector,
+                    detailReason = "WALK_SPEED_ZERO", approachDistance = connector.approachDistance }
             end
-            if horizontalDistance > (config.maxFallHorizontal or 12) then
-                return false, { reason = "FALL_DISTANCE_EXCEEDED", verticalDelta = verticalDelta, horizontalDistance = horizontalDistance }
+            local trajectory, trajectoryError = FallModel.plan(
+                connector.takeoff, connector.landing, profile, config)
+            if not trajectory then
+                if trajectoryError then trajectoryError.connector = connector end
+                return false, trajectoryError
             end
-            local supportParts = {}
-            local fromPart = fromSurface.metadata and fromSurface.metadata.part
-            local toPart = toSurface.metadata and toSurface.metadata.part
-            if fromPart then supportParts[#supportParts + 1] = fromPart end
-            if toPart and toPart ~= fromPart then supportParts[#supportParts + 1] = toPart end
-            local clear, clearDiagnostic = self:_segmentClear(fromPosition, toPosition, "FALL", supportParts)
+            local supportParts = { connector.takeoffPart }
+            if connector.landingPart ~= connector.takeoffPart then
+                supportParts[#supportParts + 1] = connector.landingPart
+            end
+            local takeoffPosition = Vector3.new(connector.takeoff.x, connector.takeoff.y, connector.takeoff.z)
+            local landingPosition = Vector3.new(connector.landing.x, connector.landing.y, connector.landing.z)
+            local clear, detail = self:_segmentClear(takeoffPosition, landingPosition, "FALL",
+                supportParts, trajectory, config)
             if not clear then
-                return false, {
-                    reason = clearDiagnostic and clearDiagnostic.reason or "FALL_SEGMENT_BLOCKED",
-                    partName = clearDiagnostic and clearDiagnostic.part and clearDiagnostic.part.Name or nil,
-                    partClass = clearDiagnostic and clearDiagnostic.part and clearDiagnostic.part.ClassName or nil,
-                }
+                local metadata = {}
+                for key, value in pairs(type(detail) == "table" and detail or {}) do metadata[key] = value end
+                metadata.reason = metadata.reason or "FALL_SEGMENT_BLOCKED"
+                metadata.partName = detail and detail.part and detail.part.Name or metadata.partName
+                metadata.partClass = detail and detail.part and detail.part.ClassName or metadata.partClass
+                metadata.horizontalDistance, metadata.rise = horizontalDistance, verticalDelta
+                metadata.connector, metadata.trajectory = connector, trajectory
+                return false, metadata
             end
-            -- FALL now uses the same real-ground/height contract as JUMP.
-            local ground, detail = self:_probeSupport(toPosition, config, {
-                probeUp = self.settings.groundProbeDepth,
-                probeLength = self.settings.groundProbeDepth + 1,
-            })
-            if not ground then
-                return false, supportFailure("FALL_LANDING_INVALID", detail)
-            end
-            return true, { drop = math.abs(verticalDelta), landingPart = ground.Instance, landing = detail }
+            return true, {
+                horizontalDistance = horizontalDistance, rise = verticalDelta, drop = trajectory.drop,
+                landingPart = connector.landingPart, landing = connector.landingSupport,
+                connector = connector, trajectory = trajectory, executionValidated = false,
+            }
         elseif transitionKind == "CLIMB" then
             return self:hasClimbableLink(fromSurface, toSurface, config)
         end
@@ -2545,19 +3088,36 @@ local function formatTransitionDiagnostic(example)
             .. " skippedDecor=" .. tostring(example.skippedNonCollidable or 0)
             .. " skippedHumanoids=" .. tostring(example.skippedHumanoids or 0)
     end
+    if example.probeX == nil and example.partName then
+        line = line .. " blocker=" .. tostring(example.partName)
+            .. " class=" .. tostring(example.partClass or "unknown")
+    end
+    if example.stage then line = line .. " stage=" .. tostring(example.stage) end
+    if example.ledgeX ~= nil then
+        line = line .. " ledge=" .. point(example.ledgeX, example.ledgeY, example.ledgeZ)
+            .. " approach=" .. number(example.approachDistance)
+    end
     if example.trajectoryModel then
         line = line .. " model=" .. tostring(example.trajectoryModel)
             .. " mode=" .. tostring(example.jumpMode)
             .. " flight=" .. number(example.flightTime)
             .. " horizontalSpeed=" .. number(example.horizontalSpeed)
             .. "/" .. number(example.maxHorizontalSpeed)
-            .. " nominalApex=" .. number(example.apexRise)
             .. " samples=" .. tostring(example.sampleCount or "pending")
+        if example.kind == "FALL" then
+            line = line .. " fallDrop=" .. number(example.drop)
+        else
+            line = line .. " nominalApex=" .. number(example.apexRise)
+        end
     elseif example.apexRise ~= nil or example.horizontalSpeed ~= nil then
-        line = line .. " nominalApex=" .. number(example.apexRise)
-            .. " allowedRise=" .. number(example.allowedApexRise)
-            .. " horizontalSpeed=" .. number(example.horizontalSpeed)
-            .. "/" .. number(example.maxHorizontalSpeed)
+        if example.apexRise ~= nil then
+            line = line .. " nominalApex=" .. number(example.apexRise)
+                .. " allowedRise=" .. number(example.allowedApexRise)
+        end
+        if example.horizontalSpeed ~= nil then
+            line = line .. " horizontalSpeed=" .. number(example.horizontalSpeed)
+                .. "/" .. number(example.maxHorizontalSpeed)
+        end
     end
     if example.climbPartName then line = line .. " climbable=" .. tostring(example.climbPartName) end
     if example.trajectorySample then
@@ -2663,7 +3223,7 @@ if type(getgenv) == "function" then
 end
 local runnerKey = "__SproutFinderFix42A"
 local runner = {
-    version = "Fix42-A v2.4",
+    version = "Fix42-A v2.5",
     state = "LOADING", running = false, closed = false, generation = 0,
     logs = {}, connections = {}, adapter = nil, lastResult = nil,
     settings = {
@@ -2877,6 +3437,17 @@ function runner:start()
                     .. tostring(jumpProfileError and jumpProfileError.reason)
                     .. "/" .. tostring(jumpProfileError and jumpProfileError.detailReason))
             end
+            local fallProfile, fallProfileError = FallModel.profile(characterCapabilities, builder.config)
+            if fallProfile then
+                self:log("INFO", string.format(
+                    "Fall model: nominal-ledge-fall; initialVerticalSpeed=0; gravity=%.2f; horizontalSpeedLimit=%.2f; ledgeStep=%.2f; ledgeSamples=%d; physical calibration=pending",
+                    fallProfile.gravity, fallProfile.maxHorizontalSpeed,
+                    builder.config.fallExitStep, builder.config.fallExitMaxSamples))
+            else
+                self:log("WARN", "FALL candidates will be rejected: "
+                    .. tostring(fallProfileError and fallProfileError.reason)
+                    .. "/" .. tostring(fallProfileError and fallProfileError.detailReason))
+            end
             local startedAt, lastUpdate = os.clock(), -math.huge
             local totalCells = (math.floor((config.maxX - config.minX) / config.cellSize) + 1)
                 * (math.floor((config.maxZ - config.minZ) / config.cellSize) + 1)
@@ -2906,7 +3477,7 @@ function runner:start()
             local graph, graphError = builder:getGraph()
             if not graph then error("GraphUnavailable: " .. tostring(graphError)) end
             if not sameActiveCapabilities(characterCapabilities, captureRunnerCapabilities(humanoid, self.workspace)) then
-                error("CharacterCapabilitiesChanged: jump settings changed during the scan; press SCAN AGAIN for a fresh graph.")
+                error("CharacterCapabilitiesChanged: movement settings changed during the scan; press SCAN AGAIN for a fresh graph.")
             end
             local valid, validationErrors = GraphModule.validateGraph(graph)
             if not valid then error("GraphValidationFailed: " .. table.concat(validationErrors, "; ")) end
@@ -2917,6 +3488,7 @@ function runner:start()
             if not inventoryOk then climbInventory = { scanOk = false, error = tostring(climbInventory) } end
             graph.metadata.characterCapabilities = characterCapabilities
             graph.metadata.jumpModelProfile = jumpProfile
+            graph.metadata.fallModelProfile = fallProfile
             graph.metadata.physicalMovementValidated = false
             local nodeCount = status.nodeCount
             local edgeCount = status.stats.acceptedTransitions
@@ -2927,6 +3499,7 @@ function runner:start()
                 supportDiagnostics = world.supportDiagnostics,
                 characterCapabilities = characterCapabilities,
                 jumpModelProfile = jumpProfile, jumpModelError = jumpProfileError,
+                fallModelProfile = fallProfile, fallModelError = fallProfileError,
                 climbDiagnostics = world.climbDiagnostics, nearbyClimbables = climbInventory,
                 graphConfig = builder.config, elapsed = elapsed,
                 nodeCount = nodeCount, edgeCount = edgeCount,
@@ -2960,7 +3533,8 @@ function runner:start()
                 self:log("INFO", "Nearby climb inventory: recognized=" .. (climbInventory.climbableCount or 0)
                     .. "; trusses=" .. (climbInventory.trussParts or 0)
                     .. "; attributed=" .. (climbInventory.climbableAttributes or 0)
-                    .. "; name-only=" .. (climbInventory.ladderNamedParts or 0))
+                    .. "; name-only=" .. (climbInventory.ladderNamedParts or 0)
+                    .. "; parts inspected=" .. (climbInventory.scannedParts or 0))
                 for index, example in ipairs(climbInventory.examples or {}) do
                     if index > 4 then break end
                     self:log("INFO", "Climb object: " .. tostring(example))
