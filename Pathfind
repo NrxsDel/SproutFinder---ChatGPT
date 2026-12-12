@@ -1,6 +1,9 @@
--- SproutFinder Fix42-A.2 standalone graph and world adapter.
--- Extracted and corrected from Fix42-C v12. Fix41 is not modified.
--- Load this file with loadstring(... )() to obtain Graph and Adapter modules.
+-- SproutFinder Fix42-A v2.1 - directly executable graph test.
+-- Execute this entire file once in the Roblox client after joining the game.
+-- Starts its own console and local graph scan. No loader or external modules.
+-- Scope: graph discovery/visualization only. Movement and harvesting are later milestones.
+-- The v2 graph/adapter logic is retained; this revision repairs startup and diagnostics.
+
 local GraphModule
 do
 --[[
@@ -47,7 +50,7 @@ do
 ]]
 
 local Fix42A = {}
-Fix42A.VERSION = "42-A.2"
+Fix42A.VERSION = "42-A.2.1"
 
 local DEFAULTS = {
     minX = -128,
@@ -664,7 +667,7 @@ do
 ]]
 
 local Adapter = {}
-Adapter.VERSION = "42-A.Adapter.2"
+Adapter.VERSION = "42-A.Adapter.2.1"
 
 local function isFinite(value)
     return type(value) == "number"
@@ -1363,4 +1366,573 @@ end
 AdapterModule = Adapter
 end
 
-return { Graph = GraphModule, Adapter = AdapterModule }
+
+-- UI-only helpers for the directly executable Fix42-A graph test.
+-- All objects belong to PlayerGui; clipboard support is optional.
+local function refreshRunnerUI(runner)
+    if runner.closed or not runner.ui then return end
+    local ui = runner.ui
+    pcall(function()
+        if not ui.output or not ui.output.Parent then return end
+        local text = table.concat(runner.logs or {}, "\n")
+        if ui.output.Text ~= text then ui.output.Text = text end
+        local bounds = ui.output.TextBounds
+        local height = math.max(30, (bounds and bounds.Y or 0) + 12)
+        ui.output.Size = UDim2.new(1, -14, 0, height)
+        ui.scroll.CanvasSize = UDim2.new(0, 0, 0, height + 8)
+        local window = ui.scroll.AbsoluteWindowSize
+        local windowHeight = window and window.Y or 0
+        ui.scroll.CanvasPosition = Vector2.new(0, math.max(0, height + 8 - windowHeight))
+    end)
+end
+
+local function createRunnerUI(runner, playerGui)
+    local ui = {}
+    runner.ui = ui
+    runner.connections = runner.connections or {}
+
+    local function connect(signal, callback)
+        local connection = signal:Connect(function(...)
+            if not runner.closed then callback(...) end
+        end)
+        runner.connections[#runner.connections + 1] = connection
+        return connection
+    end
+
+    local function corner(parent, pixels)
+        local item = Instance.new("UICorner")
+        item.CornerRadius = UDim.new(0, pixels)
+        item.Parent = parent
+    end
+
+    local function label(parent, name, text, position, size, fontSize)
+        local item = Instance.new("TextLabel")
+        item.Name = name
+        item.BackgroundTransparency = 1
+        item.Position = position
+        item.Size = size
+        item.Font = Enum.Font.Gotham
+        item.Text = text
+        item.TextColor3 = Color3.fromRGB(225, 232, 243)
+        item.TextSize = fontSize
+        item.TextXAlignment = Enum.TextXAlignment.Left
+        item.TextYAlignment = Enum.TextYAlignment.Center
+        item.Parent = parent
+        return item
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SproutFinderFix42A"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = false
+    gui.DisplayOrder = 9998
+    runner.gui = gui
+    gui.Parent = playerGui
+
+    local panel = Instance.new("Frame")
+    panel.Name = "GraphTestPanel"
+    panel.Position = UDim2.new(0, 10, 0, 10)
+    panel.Size = UDim2.new(0.94, -20, 0.46, 0)
+    panel.BackgroundColor3 = Color3.fromRGB(18, 23, 32)
+    panel.BackgroundTransparency = 0.04
+    panel.BorderSizePixel = 0
+    panel.Parent = gui
+    ui.panel = panel
+    corner(panel, 10)
+
+    local limits = Instance.new("UISizeConstraint")
+    limits.MinSize = Vector2.new(260, 235)
+    limits.MaxSize = Vector2.new(720, 350)
+    limits.Parent = panel
+
+    local title = label(panel, "Title", "SPROUTFINDER  |  " .. tostring(runner.version),
+        UDim2.new(0, 12, 0, 6), UDim2.new(1, -82, 0, 24), 12)
+    title.Font = Enum.Font.GothamBold
+    title.TextTruncate = Enum.TextTruncate.AtEnd
+    local subtitle = label(panel, "Subtitle", "Navigation graph test",
+        UDim2.new(0, 12, 0, 31), UDim2.new(1, -24, 0, 18), 11)
+    subtitle.TextColor3 = Color3.fromRGB(160, 179, 205)
+
+    ui.status = label(panel, "Status", "Loading graph test...",
+        UDim2.new(0, 12, 0, 53), UDim2.new(1, -24, 0, 32), 12)
+    ui.status.TextColor3 = Color3.fromRGB(116, 196, 255)
+    ui.status.TextWrapped = true
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = "LogScroll"
+    scroll.Position = UDim2.new(0, 10, 0, 91)
+    scroll.Size = UDim2.new(1, -20, 1, -161)
+    scroll.BackgroundColor3 = Color3.fromRGB(10, 14, 21)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 6
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    scroll.Parent = panel
+    ui.scroll = scroll
+    corner(scroll, 5)
+
+    local output = Instance.new("TextBox")
+    output.Name = "LogText"
+    output.Position = UDim2.new(0, 5, 0, 4)
+    output.Size = UDim2.new(1, -14, 0, 30)
+    output.BackgroundTransparency = 1
+    output.ClearTextOnFocus = false
+    output.MultiLine = true
+    output.TextWrapped = true
+    output.Text = ""
+    output.TextColor3 = Color3.fromRGB(221, 231, 242)
+    output.Font = Enum.Font.Code
+    output.TextSize = 11
+    output.TextXAlignment = Enum.TextXAlignment.Left
+    output.TextYAlignment = Enum.TextYAlignment.Top
+    output.TextEditable = false
+    output.Parent = scroll
+    ui.output = output
+
+    local function button(name, text, x, width, color, callback)
+        local item = Instance.new("TextButton")
+        item.Name = name
+        item.Position = UDim2.new(x, 10, 1, -44)
+        item.Size = UDim2.new(width, -14, 0, 34)
+        item.BackgroundColor3 = color
+        item.BorderSizePixel = 0
+        item.Font = Enum.Font.GothamBold
+        item.Text = text
+        item.TextSize = 11
+        item.TextColor3 = Color3.fromRGB(255, 255, 255)
+        item.Parent = panel
+        corner(item, 6)
+        connect(item.Activated, callback)
+        return item
+    end
+
+    ui.scanButton = button("ScanAgain", "SCAN AGAIN", 0, 0.40,
+        Color3.fromRGB(33, 102, 156), function()
+            local started, reason = runner:start()
+            if started == false then
+                runner:log("INFO", tostring(reason or "A scan is already active."))
+            end
+        end)
+    ui.stopButton = button("Stop", "STOP", 0.40, 0.27,
+        Color3.fromRGB(155, 57, 61), function()
+            runner:stop("Stopped by user")
+        end)
+    ui.copyStatus = label(panel, "CopyStatus", "COPY LOG includes startup errors and scan results.",
+        UDim2.new(0, 12, 1, -68), UDim2.new(1, -24, 0, 20), 10)
+    ui.copyStatus.TextColor3 = Color3.fromRGB(160, 179, 205)
+    ui.copyStatus.TextTruncate = Enum.TextTruncate.AtEnd
+
+    ui.copyButton = button("CopyLog", "COPY LOG", 0.67, 0.33,
+        Color3.fromRGB(59, 78, 104), function()
+            local text = table.concat(runner.logs or {}, "\n")
+            local copied = false
+            if type(setclipboard) == "function" then
+                local ok, result = pcall(setclipboard, text)
+                copied = ok and result ~= false
+            end
+            if copied then
+                ui.copyStatus.Text = "Log copied to clipboard."
+            else
+                pcall(function()
+                    output:CaptureFocus()
+                    output.CursorPosition = #output.Text + 1
+                    output.SelectionStart = 1
+                end)
+                ui.copyStatus.Text = "Select the log text and copy it."
+            end
+        end)
+
+    local hide = Instance.new("TextButton")
+    hide.Name = "Hide"
+    hide.Position = UDim2.new(1, -66, 0, 8)
+    hide.Size = UDim2.new(0, 56, 0, 25)
+    hide.BackgroundColor3 = Color3.fromRGB(53, 64, 82)
+    hide.BorderSizePixel = 0
+    hide.Text = "HIDE"
+    hide.Font = Enum.Font.GothamBold
+    hide.TextSize = 10
+    hide.TextColor3 = Color3.fromRGB(235, 240, 248)
+    hide.Parent = panel
+    corner(hide, 5)
+
+    local reopen = Instance.new("TextButton")
+    reopen.Name = "Reopen"
+    reopen.Position = UDim2.new(0, 10, 0, 10)
+    reopen.Size = UDim2.new(0, 155, 0, 38)
+    reopen.BackgroundColor3 = Color3.fromRGB(33, 102, 156)
+    reopen.BorderSizePixel = 0
+    reopen.Text = "SPROUTFINDER LOG"
+    reopen.Font = Enum.Font.GothamBold
+    reopen.TextSize = 11
+    reopen.TextColor3 = Color3.fromRGB(255, 255, 255)
+    reopen.Visible = false
+    reopen.Parent = gui
+    corner(reopen, 7)
+    ui.reopen = reopen
+    connect(hide.Activated, function()
+        panel.Visible = false
+        reopen.Visible = true
+    end)
+    connect(reopen.Activated, function()
+        panel.Visible = true
+        reopen.Visible = false
+        refreshRunnerUI(runner)
+    end)
+
+    -- Text bounds can settle one render step after a log update or resize.
+    connect(output:GetPropertyChangedSignal("TextBounds"), function()
+        refreshRunnerUI(runner)
+    end)
+    refreshRunnerUI(runner)
+    return gui
+end
+
+-- Direct-execution lifecycle. This runner scans and visualizes; it never moves
+-- the avatar, chooses a sprout, activates a tool, or teleports the player.
+local function describeRunnerError(value)
+    local message = tostring(value)
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+        local ok, trace = pcall(debug.traceback, message, 2)
+        if ok then return trace end
+    end
+    return message
+end
+
+local runnerEnvironment = _G
+if type(getgenv) == "function" then
+    local ok, environment = pcall(getgenv)
+    if ok and type(environment) == "table" then runnerEnvironment = environment end
+end
+local runnerKey = "__SproutFinderFix42A"
+local runner = {
+    version = "Fix42-A v2.1",
+    state = "LOADING", running = false, closed = false, generation = 0,
+    logs = {}, connections = {}, adapter = nil, lastResult = nil,
+    settings = {
+        radius = 24, cellSize = 8, workBudget = 6,
+        maxSurfacesPerCell = 4, maxRayLayers = 8,
+        maxScanSeconds = 120, characterWaitSeconds = 15,
+        maxVisualNodes = 120, maxVisualEdges = 160,
+    },
+}
+
+function runner:log(level, message)
+    if self.closed then return end
+    local line = "[" .. tostring(level) .. "] " .. tostring(message)
+    self.logs[#self.logs + 1] = line
+    while #self.logs > 240 do table.remove(self.logs, 1) end
+    local output = level == "ERROR" and warn or print
+    if type(output) == "function" then
+        pcall(output, "[SproutFinder " .. self.version .. "] " .. line)
+    end
+    refreshRunnerUI(self)
+end
+
+function runner:setStatus(state, message)
+    if self.closed then return end
+    self.state = state
+    self.statusText = tostring(message)
+    if self.ui and self.ui.status then
+        pcall(function()
+            self.ui.status.Text = self.statusText
+            local color = Color3.fromRGB(116, 196, 255)
+            if state == "ERROR" then color = Color3.fromRGB(255, 135, 135)
+            elseif state == "COMPLETE" then color = Color3.fromRGB(126, 225, 160)
+            elseif state == "EMPTY" or state == "NO_EDGES" or state == "STOPPED" then
+                color = Color3.fromRGB(255, 210, 120)
+            end
+            self.ui.status.TextColor3 = color
+        end)
+    end
+end
+
+function runner:_clearVisualization()
+    local folder = self.debugFolder
+    self.debugFolder = nil
+    if folder then pcall(function() folder:Destroy() end) end
+end
+
+function runner:stop(reason)
+    if self.closed then return false end
+    self.generation = self.generation + 1
+    self.running = false
+    local world = self.adapter
+    self.adapter = nil
+    if world then pcall(function() world:destroy() end) end
+    self:_clearVisualization()
+    self:setStatus("STOPPED", reason or "Scan stopped. Use SCAN AGAIN to retry.")
+    self:log("INFO", reason or "Scan stopped")
+    return true
+end
+
+function runner:shutdown(reason)
+    if self.closed then return end
+    self:stop(reason or "Replaced by a new script execution")
+    self.closed = true
+    self.state = "CLOSED"
+    for _, connection in ipairs(self.connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    self.connections = {}
+    if self.gui then pcall(function() self.gui:Destroy() end) end
+    self.gui, self.ui = nil, nil
+    if runnerEnvironment[runnerKey] == self then runnerEnvironment[runnerKey] = nil end
+end
+
+local function visualizeRunnerGraph(owner, graph, active)
+    owner:_clearVisualization()
+    local folder = Instance.new("Folder")
+    folder.Name = "SproutFinder_Fix42A_Graph"
+    owner.debugFolder = folder
+    folder.Parent = owner.workspace
+    local colors = {
+        WALK = Color3.fromRGB(90, 225, 135),
+        SLOPE = Color3.fromRGB(90, 175, 255),
+        JUMP = Color3.fromRGB(255, 215, 85),
+        CLIMB = Color3.fromRGB(205, 125, 255),
+        FALL = Color3.fromRGB(255, 145, 90),
+    }
+    local function makePart(name, color)
+        local part = Instance.new("Part")
+        part.Name = name
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanTouch = false
+        part.CanQuery = false
+        part.Material = Enum.Material.Neon
+        part.Color = color
+        return part
+    end
+    local nodesDrawn, edgesDrawn = 0, 0
+    for _, node in pairs(graph.nodes) do
+        if not active() then return end
+        if nodesDrawn >= owner.settings.maxVisualNodes then break end
+        local marker = makePart("GraphNode", Color3.fromRGB(90, 225, 135))
+        marker.Shape = Enum.PartType.Ball
+        marker.Size = Vector3.new(0.65, 0.65, 0.65)
+        marker.Position = Vector3.new(node.x, node.y + 0.15, node.z)
+        marker.Parent = folder
+        nodesDrawn = nodesDrawn + 1
+        if nodesDrawn % 40 == 0 then task.wait() end
+    end
+    for fromId, outgoing in pairs(graph.edges) do
+        if not active() then return end
+        if edgesDrawn >= owner.settings.maxVisualEdges then break end
+        local fromNode = graph.nodes[fromId]
+        for _, edge in ipairs(outgoing) do
+            if not active() then return end
+            if edgesDrawn >= owner.settings.maxVisualEdges then break end
+            local toNode = graph.nodes[edge.to]
+            if fromNode and toNode then
+                local a = Vector3.new(fromNode.x, fromNode.y + 0.15, fromNode.z)
+                local b = Vector3.new(toNode.x, toNode.y + 0.15, toNode.z)
+                local length = (b - a).Magnitude
+                if length > 0.05 then
+                    local part = makePart("GraphEdge_" .. edge.kind, colors[edge.kind])
+                    part.Size = Vector3.new(0.10, 0.10, length)
+                    part.CFrame = CFrame.new((a + b) * 0.5, b)
+                    part.Parent = folder
+                    edgesDrawn = edgesDrawn + 1
+                    if edgesDrawn % 40 == 0 then task.wait() end
+                end
+            end
+        end
+    end
+    if active() then
+        owner:log("INFO", "Visualization: " .. nodesDrawn .. " nodes, " .. edgesDrawn .. " edges (display capped)")
+    end
+end
+
+function runner:start()
+    if self.closed then return false, "This script instance has been replaced." end
+    if self.running then return false, "A scan is already active. Use STOP first." end
+    if not self.player or not self.workspace then return false, "Startup is not ready yet." end
+    self.generation = self.generation + 1
+    local generation = self.generation
+    local function active()
+        return not self.closed and self.generation == generation
+            and runnerEnvironment[runnerKey] == self
+    end
+    self.running = true
+    self.lastResult, self.lastError = nil, nil
+    self:_clearVisualization()
+    self:setStatus("WAITING_CHARACTER", "Waiting for your character...")
+    self:log("INFO", "Starting graph scan; radius=" .. self.settings.radius .. " studs, cell=" .. self.settings.cellSize)
+
+    task.spawn(function()
+        local world = nil
+        local ok, failure = xpcall(function()
+            if not active() then return end
+            local deadline = os.clock() + self.settings.characterWaitSeconds
+            local character, root, humanoid
+            repeat
+                if not active() then return end
+                character = self.player.Character
+                root = character and character:FindFirstChild("HumanoidRootPart")
+                humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                if root and root.Parent and humanoid and humanoid.Health > 0 then break end
+                if os.clock() >= deadline then
+                    error("CharacterUnavailable: wait until your character has spawned, then press SCAN AGAIN.")
+                end
+                task.wait(0.1)
+            until false
+
+            local center = root.Position
+            local settings = self.settings
+            local config = {
+                minX = center.X - settings.radius, maxX = center.X + settings.radius,
+                minZ = center.Z - settings.radius, maxZ = center.Z + settings.radius,
+                minY = center.Y - 80, maxY = center.Y + 80,
+                cellSize = settings.cellSize, maxSurfacesPerCell = settings.maxSurfacesPerCell,
+            }
+            self:setStatus("INITIALIZING_ADAPTER", "Preparing world queries...")
+            self:log("INFO", "Character ready; initializing the world adapter")
+            task.wait() -- Render the console before the initial descendant scan.
+            if not active() then return end
+            world = AdapterModule.new({
+                workspace = self.workspace, character = character,
+                minY = config.minY, maxY = config.maxY,
+                maxRayLayers = settings.maxRayLayers,
+            })
+            if not active() then return end
+            self.adapter = world
+            local builder, builderError = GraphModule.new(config, world)
+            if not builder then error("GraphConfigurationError: " .. tostring(builderError)) end
+            local startedAt, lastUpdate = os.clock(), -math.huge
+            local totalCells = (math.floor((config.maxX - config.minX) / config.cellSize) + 1)
+                * (math.floor((config.maxZ - config.minZ) / config.cellSize) + 1)
+            self:setStatus("SCANNING", "Scanning nearby surfaces...")
+            self:log("INFO", "Graph scan started: " .. totalCells .. " grid cells")
+            while not builder:isDone() do
+                if not active() then return end
+                if self.player.Character ~= character or not root.Parent or humanoid.Health <= 0 then
+                    error("CharacterChanged: scan cancelled; respawn and press SCAN AGAIN.")
+                end
+                if os.clock() - startedAt > settings.maxScanSeconds then
+                    error("ScanTimeout: graph scan exceeded " .. settings.maxScanSeconds .. " seconds. STOP is available during scans.")
+                end
+                local status = builder:step(settings.workBudget)
+                self.lastStatus = status
+                if status.failed then error("GraphBuildFailed: " .. tostring(status.error)) end
+                if os.clock() - lastUpdate >= 0.5 or status.done then
+                    lastUpdate = os.clock()
+                    local progress = status.phase == "SAMPLE"
+                        and ("Sampling " .. status.stats.sampledCells .. "/" .. totalCells .. " cells")
+                        or ("Connecting " .. status.nodeCount .. " nodes")
+                    self:setStatus("SCANNING", progress .. " | " .. status.stats.acceptedTransitions .. " transitions")
+                end
+                if not status.done then task.wait() end
+            end
+            if not active() then return end
+            local graph, graphError = builder:getGraph()
+            if not graph then error("GraphUnavailable: " .. tostring(graphError)) end
+            local valid, validationErrors = GraphModule.validateGraph(graph)
+            if not valid then error("GraphValidationFailed: " .. table.concat(validationErrors, "; ")) end
+            local status = builder:getStatus()
+            local nodeCount = status.nodeCount
+            local edgeCount = status.stats.acceptedTransitions
+            local elapsed = os.clock() - startedAt
+            self.lastResult = {
+                graph = graph, status = status, valid = valid,
+                graphConfig = builder.config, elapsed = elapsed,
+                nodeCount = nodeCount, edgeCount = edgeCount,
+            }
+            self:log("INFO", string.format("Scan built: %d nodes, %d transitions in %.2fs", nodeCount, edgeCount, elapsed))
+            local kinds = status.stats.acceptedTransitionsByKind
+            for _, kind in ipairs({"WALK", "SLOPE", "CLIMB", "JUMP", "FALL"}) do
+                self:log("INFO", kind .. "=" .. tostring(kinds[kind] or 0))
+            end
+            self:log("INFO", "Rejected surfaces=" .. status.stats.rejectedSurfaces
+                .. "; rejected transitions=" .. status.stats.rejectedTransitions
+                .. "; adapter errors=" .. status.stats.adapterErrors)
+            for reason, count in pairs(status.stats.rejectedTransitionsByReason) do
+                self:log("INFO", "Rejected " .. tostring(reason) .. "=" .. count)
+            end
+            if nodeCount > 0 then
+                self:setStatus("VISUALIZING", "Drawing the graph preview...")
+                visualizeRunnerGraph(self, graph, active)
+            end
+            if not active() then return end
+            if nodeCount == 0 then
+                self:setStatus("EMPTY", "Scan finished: no accepted surfaces. Move to open ground and scan again.")
+                self:log("WARN", "No accepted surfaces. The file loaded, but this scan did not produce a usable graph.")
+            elseif edgeCount == 0 then
+                self:setStatus("NO_EDGES", "Scan finished: surfaces found, but no usable connections.")
+                self:log("WARN", "No transitions accepted. Copy this log to investigate the graph checks.")
+            else
+                self:setStatus("COMPLETE", "Scan complete: " .. nodeCount .. " nodes, " .. edgeCount .. " transitions.")
+                self:log("INFO", "Graph structure validated. Physical movement testing is still a later step.")
+            end
+        end, describeRunnerError)
+
+        -- Always release this run's adapter, even after a thrown API error.
+        if world then pcall(function() world:destroy() end) end
+        if self.adapter == world then self.adapter = nil end
+        if not active() then return end
+        self.running = false
+        if not ok then
+            self.lastResult = nil
+            self.lastError = tostring(failure)
+            self:_clearVisualization()
+            self:setStatus("ERROR", "Scan failed. Use COPY LOG to capture the error; SCAN AGAIN retries.")
+            self:log("ERROR", failure)
+        end
+    end)
+    return true
+end
+
+-- A shared owner prevents repeated whole-file executions from retaining workers.
+local previousRunner = runnerEnvironment[runnerKey]
+if type(previousRunner) == "table" and type(previousRunner.shutdown) == "function" then
+    pcall(function() previousRunner:shutdown("Replaced by " .. runner.version) end)
+end
+runnerEnvironment[runnerKey] = runner
+runner:log("INFO", "File loaded. Preparing the on-screen graph test...")
+
+local launchOk, launchError = pcall(function()
+    if type(task) ~= "table" or type(task.spawn) ~= "function" or type(task.wait) ~= "function" then
+        error("RobloxTaskUnavailable: execute this complete file in the Roblox client.")
+    end
+    task.spawn(function()
+        local ok, failure = xpcall(function()
+            if runner.closed then return end
+            local players = game:GetService("Players")
+            local deadline = os.clock() + 10
+            while not players.LocalPlayer do
+                if runner.closed then return end
+                if os.clock() >= deadline then
+                    error("LocalPlayerUnavailable: this graph test needs a Roblox client session.")
+                end
+                task.wait(0.1)
+            end
+            runner.player = players.LocalPlayer
+            runner.workspace = game:GetService("Workspace")
+            local playerGui
+            deadline = os.clock() + 10
+            repeat
+                if runner.closed then return end
+                playerGui = runner.player:FindFirstChild("PlayerGui")
+                if playerGui then break end
+                if os.clock() >= deadline then error("PlayerGuiUnavailable: no on-screen UI parent became available.") end
+                task.wait(0.1)
+            until false
+            createRunnerUI(runner, playerGui)
+            runner:setStatus("READY", "Loaded. Starting the first graph scan...")
+            runner:log("INFO", "Console ready. STOP cancels; SCAN AGAIN starts a fresh local scan.")
+            task.wait()
+            if not runner.closed and runner.state == "READY" then runner:start() end
+        end, describeRunnerError)
+        if not ok and not runner.closed then
+            runner.lastError = tostring(failure)
+            runner:setStatus("ERROR", "Startup failed. See the log or executor output.")
+            runner:log("ERROR", failure)
+        end
+    end)
+end)
+if not launchOk then
+    runner.lastError = tostring(launchError)
+    runner:setStatus("ERROR", "Startup failed; see executor output.")
+    runner:log("ERROR", launchError)
+end
+
+return { Graph = GraphModule, Adapter = AdapterModule, Runner = runner, Version = runner.version }
