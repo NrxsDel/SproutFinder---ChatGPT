@@ -1,0 +1,126 @@
+-- Paste into a Lua executor that supports loadstring and readfile, OR replace loader below with GitHub raw source.
+-- This tests Fix42-B on synthetic graphs; it does NOT move the character or scan the map.
+local A = (function()
+-- SproutFinder Fix42-B1 v1.0 | Pure Lua 5.1 compatible | NO character movement.
+-- Compatible with Fix42-A.2.5 graph: nodes[id]={x,y,z,...}; edges[id]={ {to,cost,kind,metadata,climbable}, ... }.
+-- Usage: local AStar = loadstring(source)(); local result = AStar.find(graph, startId, goalId, options)
+-- Result: {ok, reason, nodeIds, steps, cost, expanded, revision}; steps reference original graph edges.
+local M = { VERSION = '42-B1.1.0' }
+local kinds = {WALK=true,SLOPE=true,JUMP=true,FALL=true,CLIMB=true}
+local function finite(n) return type(n)=='number' and n==n and n~=math.huge and n~=-math.huge end
+local function validNode(n) return type(n)=='table' and finite(n.x) and finite(n.y) and finite(n.z) end
+local function less(a,b)
+    if a.f~=b.f then return a.f<b.f end
+    if a.g~=b.g then return a.g<b.g end
+    return a.seq<b.seq
+end
+local function push(h,v)
+    local i=#h+1; h[i]=v
+    while i>1 do local p=math.floor(i/2); if not less(h[i],h[p]) then break end; h[i],h[p]=h[p],h[i]; i=p end
+end
+local function pop(h)
+    local root=h[1]; local last=table.remove(h)
+    if #h>0 then
+        h[1]=last; local i=1
+        while true do
+            local l=i*2; if l>#h then break end
+            local r=l+1; local m=l
+            if r<=#h and less(h[r],h[l]) then m=r end
+            if not less(h[m],h[i]) then break end
+            h[i],h[m]=h[m],h[i]; i=m
+        end
+    end
+    return root
+end
+local function fail(reason,expanded,revision)
+    return {ok=false,reason=reason,nodeIds={},steps={},cost=nil,expanded=expanded or 0,revision=revision}
+end
+function M.validate(graph)
+    if type(graph)~='table' or type(graph.nodes)~='table' or type(graph.edges)~='table' then return false,'INVALID_GRAPH' end
+    for id,node in pairs(graph.nodes) do
+        if not validNode(node) or node.flowerTop==true or node.name=='FlowerTop' or node.instanceName=='FlowerTop' then return false,'INVALID_NODE:'..tostring(id) end
+        if type(graph.edges[id])~='table' then return false,'MISSING_EDGES:'..tostring(id) end
+    end
+    for id,out in pairs(graph.edges) do
+        if not graph.nodes[id] or type(out)~='table' then return false,'INVALID_EDGE_LIST:'..tostring(id) end
+        for i=1,#out do
+            local e=out[i]
+            if type(e)~='table' or not graph.nodes[e.to] or not finite(e.cost) or e.cost<0 or not kinds[e.kind] then
+                return false,'INVALID_EDGE:'..tostring(id)..':'..tostring(i)
+            end
+        end
+    end
+    return true
+end
+-- Zero heuristic is deliberate: arbitrary nonnegative edge costs mean geometric distance
+-- is not necessarily admissible. This is Dijkstra-equivalent A*, guaranteeing optimality.
+function M.find(graph,startId,goalId,opts)
+    opts=opts or {}
+    local rev=type(graph)=='table' and graph.revision or nil
+    local ok,why=M.validate(graph)
+    if not ok then return fail(why,0,rev) end
+    if not graph.nodes[startId] then return fail('INVALID_START',0,rev) end
+    if not graph.nodes[goalId] then return fail('INVALID_GOAL',0,rev) end
+    if startId==goalId then return {ok=true,reason='FOUND',nodeIds={startId},steps={},cost=0,expanded=0,revision=rev} end
+    local limit=opts.maxExpanded or 100000
+    if not finite(limit) or limit<1 then return fail('INVALID_LIMIT',0,rev) end
+    local h,g,previous,seq={}, {}, {},0
+    g[startId]=0; seq=seq+1; push(h,{id=startId,g=0,f=0,seq=seq})
+    local expanded=0
+    while #h>0 do
+        if type(opts.cancelled)=='function' and opts.cancelled() then return fail('CANCELLED',expanded,rev) end
+        if graph.revision~=rev then return fail('GRAPH_CHANGED',expanded,rev) end
+        local cur=pop(h)
+        if cur.g==g[cur.id] then
+            if cur.id==goalId then
+                local ids,steps={},{}; local at=goalId
+                while at~=startId do
+                    table.insert(ids,1,at)
+                    local p=previous[at]
+                    if not p then return fail('BROKEN_PARENT_CHAIN',expanded,rev) end
+                    table.insert(steps,1,{from=p.from,to=at,kind=p.edge.kind,cost=p.edge.cost,metadata=p.edge.metadata,climbable=p.edge.climbable,edge=p.edge})
+                    at=p.from
+                end
+                table.insert(ids,1,startId)
+                return {ok=true,reason='FOUND',nodeIds=ids,steps=steps,cost=cur.g,expanded=expanded,revision=rev}
+            end
+            if expanded>=limit then return fail('SEARCH_LIMIT',expanded,rev) end
+            expanded=expanded+1
+            local out=graph.edges[cur.id]
+            for i=1,#out do
+                local e=out[i]; local nextG=cur.g+e.cost
+                if not finite(nextG) then return fail('COST_OVERFLOW',expanded,rev) end
+                if g[e.to]==nil or nextG<g[e.to] then
+                    g[e.to]=nextG; previous[e.to]={from=cur.id,edge=e}
+                    seq=seq+1; push(h,{id=e.to,g=nextG,f=nextG,seq=seq})
+                end
+            end
+        end
+    end
+    return fail('UNREACHABLE',expanded,rev)
+end
+return M
+
+end)()
+local passed,failed=0,0
+local function node(x,y,z) return {x=x,y=y or 0,z=z or 0} end
+local function graph()
+ return {revision=1,nodes={A=node(0),B=node(1),C=node(2),D=node(3)},edges={A={},B={},C={},D={}}}
+end
+local function edge(g,a,b,c,k,m) table.insert(g.edges[a],{to=b,cost=c,kind=k or 'WALK',metadata=m}) end
+local function test(name,fn)
+ local ok,err=pcall(fn)
+ if ok then passed=passed+1; print('[PASS] '..name) else failed=failed+1; warn('[FAIL] '..name..' '..tostring(err)) end
+end
+local function eq(a,b) assert(a==b,tostring(a)..' ~= '..tostring(b)) end
+test('cheapest path beats direct route',function() local g=graph();edge(g,'A','D',20);edge(g,'A','B',2);edge(g,'B','D',3);local r=A.find(g,'A','D');eq(r.cost,5);eq(#r.steps,2) end)
+test('one-way fall not reversed',function() local g=graph();edge(g,'A','B',1,'FALL');eq(A.find(g,'B','A').reason,'UNREACHABLE') end)
+test('climb metadata preserved',function() local g=graph();local m={waypoints={1,2,3,4}};edge(g,'A','B',4,'CLIMB',m);local r=A.find(g,'A','B');eq(r.steps[1].metadata,m);eq(r.steps[1].kind,'CLIMB') end)
+test('start equals goal',function() local g=graph();local r=A.find(g,'A','A');eq(r.cost,0);eq(#r.steps,0) end)
+test('unreachable',function() eq(A.find(graph(),'A','D').reason,'UNREACHABLE') end)
+test('invalid start',function() eq(A.find(graph(),'X','D').reason,'INVALID_START') end)
+test('invalid negative edge cost',function() local g=graph();edge(g,'A','B',-1);eq(A.find(g,'A','B').ok,false) end)
+test('search limit',function() local g=graph();edge(g,'A','B',1);edge(g,'B','C',1);eq(A.find(g,'A','C',{maxExpanded=1}).reason,'SEARCH_LIMIT') end)
+test('cancellation',function() eq(A.find(graph(),'A','D',{cancelled=function() return true end}).reason,'CANCELLED') end)
+test('zero-cost edges',function() local g=graph();edge(g,'A','B',0);edge(g,'B','D',0);eq(A.find(g,'A','D').cost,0) end)
+print('[SUMMARY] Fix42-B1 tests: '..passed..'/10 passed; '..failed..' failed')
